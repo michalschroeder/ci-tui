@@ -119,6 +119,25 @@ fn validate_invalid_config_exits_2() {
     assert_code(&out, exit::CONFIG_ERROR);
 }
 
+/// #272 repro: a check id twice in one group, no `ci-tui.local.yaml`
+#[rstest::rstest]
+#[case::validate(&["validate"])]
+#[case::list(&["--list", "--files", "a.rs"])]
+fn duplicate_check_id_in_group_exits_2(#[case] args: &[&str]) {
+    let check = "        name: C\n        command: 'true'\n";
+    let config = format!(
+        "{YAML_HEAD}runner: local\nchecks:\n  g:\n    checks:\n      lint:\n{check}      lint:\n{check}"
+    );
+    let (_tmp, out) = run_config(&config, args);
+    assert_code(&out, exit::CONFIG_ERROR);
+    let stderr = stderr(&out);
+    assert!(stderr.contains("ci-tui.yaml"), "{stderr}");
+    assert!(
+        stderr.contains("duplicate entry with key \"lint\""),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn validate_valid_config_exits_0() {
     let (_tmp, out) = run_config(&local_yaml("'true'"), &["validate"]);
