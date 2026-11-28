@@ -994,7 +994,7 @@ fn read_overrides(path: &Path) -> Result<Option<serde_yaml::Value>> {
         content => content
             .with_context(|| format!("Failed to read local config file: {}", path.display()))?,
     };
-    let overrides: Option<LocalOverrides> = serde_yaml::from_str(&content).with_context(|| {
+    let overrides: Option<LocalOverrides> = parse_unique(&content).with_context(|| {
         format!(
             "Invalid local config file: {} (allowed: docker.service, docker.env, \
                  local.env, max_parallel, notify)",
@@ -1002,6 +1002,22 @@ fn read_overrides(path: &Path) -> Result<Option<serde_yaml::Value>> {
         )
     })?;
     Ok(overrides.map(serde_yaml::to_value).transpose()?)
+}
+
+/// `content` parsed as `T`, with duplicate mapping keys anywhere rejected
+/// (`T`'s maps would keep the last entry). The duplicates come from a
+/// [`serde_yaml::Value`] parse, whose `Mapping` rejects them (error: the
+/// map's path, the key and the line where that map starts); the value is
+/// then dropped, so `T` still comes from the text as written.
+//
+// Alternative: build `T` from that value; rejected, the round trip rewrites
+// plain scalars (`1.10` → `1.1`, #311). A `deserialize_with` per map field
+// was rejected too: every map (`checks`, `file_patterns`, each `env`) would
+// need it, and new ones would silently miss it.
+fn parse_unique<T: serde::de::DeserializeOwned>(content: &str) -> Result<T> {
+    let parsed = serde_yaml::from_str(content)?;
+    serde_yaml::from_str::<serde_yaml::Value>(content)?;
+    Ok(parsed)
 }
 
 /// Merge `local` into `base`: mappings key by key (`env` maps: local wins
@@ -1046,7 +1062,7 @@ pub fn load_config(path: &Path) -> Result<CiConfig> {
         .map_err(ConfigError)?;
 
     // Parsed alone first: its errors keep their line numbers
-    let mut config: CiConfig = serde_yaml::from_str(&content)
+    let mut config: CiConfig = parse_unique(&content)
         .with_context(|| format!("Failed to parse config file: {}", path.display()))
         .map_err(ConfigError)?;
     let local_path = path.with_file_name(LOCAL_CONFIG_FILE);
@@ -3371,6 +3387,91 @@ checks:
                 "{msg}"
             );
             assert!(msg.contains(LOCAL_CONFIG_FILE), "{msg}");
+        }
+
+        /// Edge case: local-mode base without `file_patterns` / `checks`,
+        /// each duplicate case adds its own
+        const GIT: &str =
+            "version: 2\ngit:\n  base_branch: main\n  fallback_branch: HEAD~1\nrunner: local\n";
+        const CHECK: &str = "        name: C\n        command: 'true'\n";
+
+        /// `GIT` plus `rest`
+        fn with_git(rest: &str) -> String {
+            format!("{GIT}{rest}")
+        }
+
+        #[rstest]
+        #[case::check_id_in_group(
+            with_git(&format!("file_patterns: {{}}\nchecks:\n  g:\n    checks:\n      lint:\n{CHECK}      lint:\n{CHECK}")),
+            "lint"
+        )]
+        #[case::group_name(
+            with_git(&format!("file_patterns: {{}}\nchecks:\n  g:\n    checks:\n      a:\n{CHECK}  g:\n    checks:\n      b:\n{CHECK}")),
+            "g"
+        )]
+        #[case::file_patterns_key(
+            with_git("file_patterns:\n  rs:\n    pattern: a\n  rs:\n    pattern: b\nchecks: {}\n"),
+            "rs"
+        )]
+        #[case::local_env_key(
+            format!("{HEAD}runner: local\nlocal:\n  env:\n    A: x\n    A: y\n"),
+            "A"
+        )]
+        #[case::docker_env_key(
+            format!("{HEAD}docker:\n  project_dir: .\n  shell: sh\n  env:\n    A: x\n    A: y\n"),
+            "A"
+        )]
+        fn duplicate_keys_rejected_naming_config_file(
+            #[case] base: String,
+            #[case] key: &str,
+            #[values(None, Some("notify: true\n"))] local: Option<&str>,
+        ) {
+            let err = load(&base, local).unwrap_err();
+            assert_eq!(crate::exit::code_for(&err), crate::exit::CONFIG_ERROR);
+            let msg = format!("{err:#}");
+            assert!(msg.contains("ci-tui.yaml"), "names the file: {msg}");
+            assert!(
+                !msg.contains(LOCAL_CONFIG_FILE),
+                "blames the config, not the local file: {msg}"
+            );
+            assert!(
+                msg.contains(&format!("duplicate entry with key \"{key}\"")),
+                "names `{key}`: {msg}"
+            );
+            assert!(msg.contains(" line "), "has a line: {msg}");
+        }
+
+        #[rstest]
+        #[case::docker_env(compose(), "docker:\n  env:\n    X: a\n    X: b\n")]
+        #[case::local_env(local_runner(), "local:\n  env:\n    X: a\n    X: b\n")]
+        fn duplicate_keys_in_local_file_rejected_naming_it(
+            #[case] base: String,
+            #[case] local: &str,
+        ) {
+            let err = load(&base, Some(local)).unwrap_err();
+            assert_eq!(crate::exit::code_for(&err), crate::exit::CONFIG_ERROR);
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(LOCAL_CONFIG_FILE),
+                "names the local file: {msg}"
+            );
+            assert!(
+                msg.contains("duplicate entry with key \"X\""),
+                "names `X`: {msg}"
+            );
+            assert!(msg.contains(" line "), "has a line: {msg}");
+        }
+
+        #[test]
+        fn plain_scalars_kept_verbatim_without_overrides() {
+            // Guard: the duplicate check must not round-trip the config
+            // through a `Value` (would turn `1.10` into `1.1`, #311)
+            let base = format!(
+                "{HEAD}docker:\n  project_dir: .\n  shell: sh\n  env: {{V: 1.10, W: 010}}\n"
+            );
+            let env = load(&base, None).unwrap().docker().unwrap().env.clone();
+            assert_eq!(env["V"], "1.10");
+            assert_eq!(env["W"], "010");
         }
 
         #[rstest]

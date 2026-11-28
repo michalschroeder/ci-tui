@@ -923,6 +923,7 @@ CI-TUI validates configuration at load time using strict schema:
 - Unknown fields are rejected (prevents typos)
 - Required fields are enforced
 - Type checking for all values
+- Duplicate keys in any mapping (a check id twice in one group, a group, a `file_patterns` key, an `env` var) are rejected naming the file, the key and the line where that mapping starts, in `ci-tui.yaml` and `ci-tui.local.yaml` alike (exit 2)
 
 **Example validation errors:**
 
