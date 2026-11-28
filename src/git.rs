@@ -27,7 +27,7 @@ use anyhow::{Context, Result};
 use indexmap::IndexSet;
 use regex::Regex;
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 /// Trait for executing git commands.
@@ -487,13 +487,147 @@ fn rev_parse_path(
     Ok(PathBuf::from(path))
 }
 
-/// Rewrite a cwd-relative path relative to `root` (`cwd.join(path)` stripped
-/// of `root`). Paths outside `root` are returned unchanged.
-pub fn to_relative(cwd: &Path, root: &Path, path: &Path) -> String {
-    let joined = cwd.join(path);
-    match joined.strip_prefix(root) {
-        Ok(rel) => rel.to_string_lossy().into_owned(),
-        Err(_) => path.to_string_lossy().into_owned(),
+/// Where a cwd-relative path lands relative to the execution root
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RelativePath {
+    /// Below the root: the root-relative path
+    Inside(String),
+    /// The root itself (not a file)
+    Root,
+    /// Not under the root
+    Outside,
+}
+
+/// Rewrite a cwd-relative (or absolute) path relative to `root` (physical,
+/// see [`resolve_cli_files`]): `cwd.join(path)` with `..` resolved as the
+/// OS does (see [`resolve_dots`]), stripped of `root`. If that fails,
+/// retried with the path's symlinks resolved (a path through a symlinked
+/// root; cwd is physical, a shell's `$PWD` may not be; see [`physical`]).
+fn to_relative(cwd: &Path, root: &Path, path: &Path) -> RelativePath {
+    let joined = resolve_dots(&cwd.join(path));
+    let physical_rel = || {
+        physical(&joined)
+            .strip_prefix(root)
+            .ok()
+            .map(Path::to_path_buf)
+    };
+    let rel = joined.strip_prefix(root).ok().map(Path::to_path_buf);
+    match rel.or_else(physical_rel) {
+        None => RelativePath::Outside,
+        Some(rel) if rel.as_os_str().is_empty() => RelativePath::Root,
+        Some(rel) => RelativePath::Inside(rel.to_string_lossy().into_owned()),
+    }
+}
+
+/// Absolute `path` without `.` / `..`. `..` follows symlinks as the OS
+/// does (`gen/..` with `gen` a symlinked dir is the target's parent): the
+/// part up to the last `..` is resolved by [`canonical_prefix`], the rest
+/// lexically ([`normalize`]; also every `..` in a missing tail).
+fn resolve_dots(path: &Path) -> PathBuf {
+    let components: Vec<Component> = path.components().collect();
+    let Some(last) = components.iter().rposition(|c| *c == Component::ParentDir) else {
+        return normalize(path);
+    };
+    let prefix: PathBuf = components[..=last].iter().collect();
+    let suffix: PathBuf = components[last + 1..].iter().collect();
+    normalize(&canonical_prefix(&prefix).join(suffix))
+}
+
+/// `path` with `.` dropped and `..` popping the previous component
+/// (lexically; `..` at the filesystem root stays there, like the OS does)
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Absolute `path` with the deepest existing ancestor canonicalised and
+/// the missing rest re-appended as given (unchanged if none resolves)
+fn canonical_prefix(path: &Path) -> PathBuf {
+    let components: Vec<Component> = path.components().collect();
+    let split = |n: usize| {
+        let base = components[..n]
+            .iter()
+            .collect::<PathBuf>()
+            .canonicalize()
+            .ok()?;
+        Some(base.join(components[n..].iter().collect::<PathBuf>()))
+    };
+    let resolved = (1..=components.len()).rev().find_map(split);
+    resolved.unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Absolute `path` (no `.` / `..`) with symlinks resolved: a dir (the
+/// root through a symlink) fully, else only its parent dirs (see
+/// [`canonical_prefix`]), so a missing file still resolves and a symlinked
+/// file keeps its own name.
+fn physical(path: &Path) -> PathBuf {
+    match path.parent().zip(path.file_name()) {
+        Some((parent, name)) if !path.is_dir() => canonical_prefix(parent).join(name),
+        _ => canonical_prefix(path),
+    }
+}
+
+/// `--files` paths resolved by [`resolve_cli_files`]
+#[derive(Debug, PartialEq, Eq)]
+pub struct CliFiles {
+    /// Root-relative paths under the root, first occurrence order, no duplicates
+    pub files: Vec<String>,
+    /// One per path dropped or not found, naming it as given
+    pub warnings: Vec<String>,
+}
+
+/// `--files` paths (cwd-relative or absolute) rewritten relative to `root`
+/// (the execution root) by [`to_relative`]. Outside it, or `root` itself:
+/// dropped with a warning. Inside but missing / not accessible: kept (a
+/// container-only path; the cache gives such a check no key) with a
+/// warning. Duplicates after rewriting are listed once. Every path outside
+/// leaves `files` empty: the caller's error.
+pub fn resolve_cli_files(cwd: &Path, root: &Path, paths: &[PathBuf]) -> CliFiles {
+    // Physical, like the paths resolved against it (cwd, canonicalised parts)
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut files = IndexSet::new();
+    let mut warnings = Vec::new();
+    for path in paths {
+        let given = path.display();
+        let warning = match to_relative(cwd, &root, path) {
+            RelativePath::Inside(rel) => {
+                let file = root.join(&rel);
+                // A duplicate was checked (and warned about) when first seen
+                files
+                    .insert(rel)
+                    .then(|| access_warning(&file, path))
+                    .flatten()
+            }
+            RelativePath::Root => Some(format!(
+                "ignoring --files path naming the project root, not a file: {given}"
+            )),
+            RelativePath::Outside => Some(format!(
+                "ignoring --files path outside the project: {given}"
+            )),
+        };
+        warnings.extend(warning);
+    }
+    let files = files.into_iter().collect();
+    CliFiles { files, warnings }
+}
+
+/// Warning about `--files` path `given` (resolved: `file`) when it does not
+/// exist or cannot be checked
+fn access_warning(file: &Path, given: &Path) -> Option<String> {
+    let given = given.display();
+    match file.try_exists() {
+        Ok(true) => None,
+        Ok(false) => Some(format!("--files path does not exist: {given}")),
+        Err(e) => Some(format!("cannot access --files path {given}: {e}")),
     }
 }
 
@@ -501,17 +635,188 @@ pub fn to_relative(cwd: &Path, root: &Path, path: &Path) -> String {
 mod tests {
     use super::*;
 
+    /// [`to_relative`] of `path` from cwd `/repo/tools`, root `/repo`
+    fn from_tools(path: &str) -> RelativePath {
+        to_relative(
+            Path::new("/repo/tools"),
+            Path::new("/repo"),
+            Path::new(path),
+        )
+    }
+
+    fn inside(rel: &str) -> RelativePath {
+        RelativePath::Inside(rel.to_string())
+    }
+
+    #[rstest::rstest]
+    #[case::cwd_relative("a.rs", "tools/a.rs")]
+    #[case::absolute_inside("/repo/b.rs", "b.rs")]
+    #[case::parent("../src/a.rs", "src/a.rs")]
+    #[case::absolute_parent("/repo/tools/../src/a.rs", "src/a.rs")]
+    #[case::inner_dot("../src/./a.rs", "src/a.rs")]
+    #[case::leading_dot("./a.rs", "tools/a.rs")]
+    #[case::down_and_up("x/../../src/a.rs", "src/a.rs")]
+    #[case::above_filesystem_root("/../repo/a.rs", "a.rs")]
+    fn to_relative_normalizes_into_the_root(#[case] path: &str, #[case] rel: &str) {
+        assert_eq!(from_tools(path), inside(rel));
+    }
+
+    #[rstest::rstest]
+    #[case::absolute("/etc/passwd")]
+    #[case::escaping_parents("../../outside.rs")]
+    #[case::sibling_with_root_prefix("/repository/a.rs")]
+    fn to_relative_outside_the_root(#[case] path: &str) {
+        assert_eq!(from_tools(path), RelativePath::Outside);
+    }
+
+    #[rstest::rstest]
+    #[case::parent("..")]
+    #[case::absolute("/repo")]
+    #[case::down_and_up("../src/..")]
+    fn to_relative_root_itself_is_no_file(#[case] path: &str) {
+        assert_eq!(from_tools(path), RelativePath::Root);
+    }
+
+    /// `<tmp>/real/repo` holding `src/a.rs` and `src/l.rs -> a.rs`, plus
+    /// `<tmp>/link -> real/repo`; the tempdir and the repo's physical path
+    fn symlinked_repo() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("real/repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/a.rs"), "").unwrap();
+        std::os::unix::fs::symlink("a.rs", repo.join("src/l.rs")).unwrap();
+        std::os::unix::fs::symlink(&repo, tmp.path().join("link")).unwrap();
+        let repo = repo.canonicalize().unwrap();
+        (tmp, repo)
+    }
+
+    #[rstest::rstest]
+    #[case::existing("src/a.rs", "src/a.rs")]
+    #[case::missing_file("src/new.rs", "src/new.rs")]
+    #[case::missing_dir("new/dir/x.rs", "new/dir/x.rs")]
+    #[case::file_symlink_kept("src/l.rs", "src/l.rs")]
+    fn to_relative_resolves_a_symlinked_root(#[case] path: &str, #[case] rel: &str) {
+        let (tmp, repo) = symlinked_repo();
+        let linked = tmp.path().join("link").join(path);
+        assert_eq!(to_relative(&repo, &repo, &linked), inside(rel));
+    }
+
     #[test]
-    fn to_relative_rewrites_cwd_relative_paths() {
-        let root = Path::new("/repo");
-        let cwd = Path::new("/repo/sub");
-        assert_eq!(to_relative(cwd, root, Path::new("a.rs")), "sub/a.rs");
-        assert_eq!(to_relative(root, root, Path::new("src/a.rs")), "src/a.rs");
-        assert_eq!(to_relative(cwd, root, Path::new("/repo/b.rs")), "b.rs");
-        assert_eq!(
-            to_relative(cwd, root, Path::new("/other/c.rs")),
-            "/other/c.rs"
+    fn resolve_cli_files_canonicalizes_a_symlinked_root() {
+        // cwd physical, root through the link
+        let (tmp, repo) = symlinked_repo();
+        let root = tmp.path().join("link");
+        let resolved = resolve_cli_files(&repo.join("src"), &root, &["a.rs".into()]);
+        assert_eq!(resolved.files, ["src/a.rs"]);
+    }
+
+    #[test]
+    fn to_relative_root_through_a_symlink_is_the_root() {
+        let (tmp, repo) = symlinked_repo();
+        let link = tmp.path().join("link");
+        assert_eq!(to_relative(&repo, &repo, &link), RelativePath::Root);
+    }
+
+    /// `<tmp>/repo` holding `src/`, `tools/config.rs`, `tools/gen ->
+    /// <tmp>/outside/bin` (a dir outside the repo) and `tools/inner ->
+    /// ../src` (inside it); the tempdir and the repo's physical path
+    fn repo_with_dir_symlinks() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join("tools")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("outside/bin")).unwrap();
+        std::fs::write(repo.join("tools/config.rs"), "").unwrap();
+        let outside = tmp.path().join("outside/bin");
+        std::os::unix::fs::symlink(outside, repo.join("tools/gen")).unwrap();
+        std::os::unix::fs::symlink("../src", repo.join("tools/inner")).unwrap();
+        let repo = repo.canonicalize().unwrap();
+        (tmp, repo)
+    }
+
+    #[rstest::rstest]
+    #[case::symlink_out_of_the_repo("tools/gen/../config.rs", RelativePath::Outside)]
+    #[case::symlink_in_the_repo("tools/inner/../config.rs", inside("config.rs"))]
+    #[case::missing_dir("tools/new/../config.rs", inside("tools/config.rs"))]
+    fn to_relative_parent_follows_a_symlinked_dir(
+        #[case] path: &str,
+        #[case] expected: RelativePath,
+    ) {
+        let (_tmp, repo) = repo_with_dir_symlinks();
+        assert_eq!(to_relative(&repo, &repo, Path::new(path)), expected);
+    }
+
+    #[test]
+    fn to_relative_symlinked_path_outside_the_root() {
+        let (tmp, repo) = symlinked_repo();
+        let outside = tmp.path().join("link/../elsewhere.rs");
+        assert_eq!(to_relative(&repo, &repo, &outside), RelativePath::Outside);
+    }
+
+    /// [`resolve_cli_files`] of `paths` in a tempdir root holding `a.rs`,
+    /// `b.rs` (cwd = root)
+    fn resolve(paths: &[&str]) -> CliFiles {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::write(root.join("a.rs"), "").unwrap();
+        std::fs::write(root.join("b.rs"), "").unwrap();
+        let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+        resolve_cli_files(&root, &root, &paths)
+    }
+
+    fn cli_files(files: &[&str], warnings: &[&str]) -> CliFiles {
+        CliFiles {
+            files: files.iter().map(|f| f.to_string()).collect(),
+            warnings: warnings.iter().map(|w| w.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn resolve_cli_files_drops_outside_paths_with_a_warning() {
+        let warning = "ignoring --files path outside the project: /etc/passwd";
+        let resolved = resolve(&["/etc/passwd", "a.rs"]);
+        assert_eq!(resolved, cli_files(&["a.rs"], &[warning]));
+    }
+
+    #[test]
+    fn resolve_cli_files_keeps_missing_paths_with_a_warning() {
+        let resolved = resolve(&["./new.rs"]);
+        let warning = "--files path does not exist: ./new.rs";
+        assert_eq!(resolved, cli_files(&["new.rs"], &[warning]));
+    }
+
+    #[test]
+    fn resolve_cli_files_keeps_unreadable_paths_with_the_error() {
+        // `a.rs` is a file, so `a.rs/x` fails with ENOTDIR, not "not found"
+        let resolved = resolve(&["a.rs/x"]);
+        assert_eq!(resolved.files, ["a.rs/x"]);
+        let [warning] = &resolved.warnings[..] else {
+            panic!("one warning: {:?}", resolved.warnings);
+        };
+        assert!(
+            warning.starts_with("cannot access --files path a.rs/x: "),
+            "{warning}"
         );
+    }
+
+    #[test]
+    fn resolve_cli_files_dedups_in_first_occurrence_order() {
+        let resolved = resolve(&["b.rs", "a.rs", "./b.rs", "x/../a.rs"]);
+        assert_eq!(resolved, cli_files(&["b.rs", "a.rs"], &[]));
+    }
+
+    #[test]
+    fn resolve_cli_files_drops_the_root_with_a_warning() {
+        let warning = "ignoring --files path naming the project root, not a file: .";
+        let resolved = resolve(&[".", "a.rs"]);
+        assert_eq!(resolved, cli_files(&["a.rs"], &[warning]));
+    }
+
+    #[test]
+    fn resolve_cli_files_all_outside_leaves_none() {
+        let resolved = resolve(&["/etc/passwd", "../x.rs"]);
+        assert!(resolved.files.is_empty(), "{resolved:?}");
+        assert_eq!(resolved.warnings.len(), 2, "{resolved:?}");
     }
 
     #[test]

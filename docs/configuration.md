@@ -400,7 +400,7 @@ Paths (and the `file_patterns` / test discovery rules matching them) are relativ
 - Docker mode: the project dir (the config's directory, or the cwd with `--config`). Only changed files under it are detected: with `svc/ci-tui.yaml`, a change to `svc/src/Foo.php` is `src/Foo.php`, and a change outside `svc/` is not listed (it could not resolve in a container whose WORKDIR is the project dir).
 - `runner: local`: the git repository root. Changed files of the whole repo, repo-relative (`svc/src/Foo.php`), wherever the config sits.
 
-`--files` paths are given relative to the cwd and rewritten relative to that directory.
+`--files` paths are given relative to the cwd (or absolute) and rewritten relative to that directory, normalised (`.` dropped, `..` resolved as the OS does, i.e. after a symlinked directory it is the parent of the link target; a path through a symlinked directory resolved): from `tools/`, `--files ../src/a.rs` is `src/a.rs`. A path outside it is dropped with a warning (docker mode: also an absolute container path such as `/app/src/a.rs`; give it relative instead), a missing one kept with a warning (see [Manual File Selection](#manual-file-selection)).
 
 **Auto-skip behavior:** If a command contains `{files}` but no files match the trigger pattern, CI-TUI automatically skips the check to prevent accidentally running against entire codebase.
 
@@ -756,7 +756,11 @@ ci-tui --config ci-tui.yaml --files src/foo.rs src/bar.rs
 
 Bypass git change detection and run checks on specific files:
 - Useful when you want to check files regardless of git state
-- Ignore patterns still apply
+- Paths are relative to the cwd (or absolute), rewritten relative to the directory checks run from (docker: the project dir, local: the repo root): `.` dropped, `..` resolved as the OS does (`tools/gen/../x.rs` with `tools/gen` a symlink is `x.rs` next to the link target), a path through a symlinked directory (or naming the directory itself) resolved, duplicates listed once
+- A path outside that directory (or naming the directory itself) is dropped with a warning (`ignoring --files path outside the project: <path>`); a missing one is kept with a warning (`--files path does not exist: <path>`), e.g. a path that only exists in the container
+- No path inside that directory: exit 2 (`no --files path is inside the project (<dir>)`), in every mode
+- Warnings go to stderr in `--simple`, `--fix` and `--list`, the TUI shows them in-app
+- Ignore patterns still apply, to the rewritten paths (dropping every path this way is not an error)
 - Can be combined with `--simple`, `--fix` or `--list`
 
 ### Staged Files Only

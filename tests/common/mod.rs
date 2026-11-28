@@ -210,6 +210,28 @@ pub fn run_in(
     run_ci_tui_env(&cwd, args, &[&ceiling[..], env].concat())
 }
 
+/// `--list` stdout of a run in `<tmp>/repo/<cwd>` (see [`run_in`]),
+/// asserting exit 0
+#[allow(dead_code)]
+pub fn list(tmp: &tempfile::TempDir, cwd: &str, extra: &[&str], env: &[(&str, &str)]) -> String {
+    let out = run_in(tmp, cwd, &[&["--list"], extra].concat(), env);
+    assert_code(&out, ci_tui::exit::SUCCESS);
+    stdout(&out)
+}
+
+/// The `--list` block naming `files` as the changed files
+#[allow(dead_code)]
+pub fn changed_block(files: &[&str]) -> String {
+    let lines: String = files.iter().map(|f| format!("  {f}\n")).collect();
+    format!("Changed files ({}):\n{lines}", files.len())
+}
+
+/// Assert `--list` stdout names exactly `files` as the changed files
+#[allow(dead_code)]
+pub fn assert_changed(stdout: &str, files: &[&str]) {
+    assert!(stdout.contains(&changed_block(files)), "{stdout}");
+}
+
 /// Tempdir with `ci-tui.yaml` = `config` and `a.rs`; a git repo if `git_init`
 #[allow(dead_code)]
 pub fn project(config: &str, git_init: bool) -> tempfile::TempDir {

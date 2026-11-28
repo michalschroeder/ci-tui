@@ -45,27 +45,49 @@ fn base_ref_hint(base_override: Option<&str>) -> String {
 /// checks run): from --files, the git index (--staged) or git detection.
 /// Git lists only files under `exec_root` (docker mode: the project dir;
 /// local mode: the repo root, so the whole repo). `--files` (cwd-relative)
-/// are rewritten relative to it; paths outside it are kept as given.
+/// are resolved against it by [`git::resolve_cli_files`]; plus its warnings.
+/// Err (exit 2) when no `--files` path is inside `exec_root`.
 fn changed_files(
     cli: &Cli,
     config: &config::CiConfig,
     cwd: &std::path::Path,
     exec_root: &std::path::Path,
-) -> git::ChangedFiles {
-    let mut changed_files = if cli.files.is_empty() {
-        git_detect_changes_or_exit(exec_root, &config.git, cli.base.as_deref(), cli.staged)
+) -> Result<(git::ChangedFiles, Vec<String>)> {
+    let (mut changed_files, warnings) = if cli.files.is_empty() {
+        let base = cli.base.as_deref();
+        let detected = git_detect_changes_or_exit(exec_root, &config.git, base, cli.staged);
+        (detected, Vec::new())
     } else {
-        git::ChangedFiles {
-            files: cli
-                .files
-                .iter()
-                .map(|p| git::to_relative(cwd, exec_root, p))
-                .collect(),
-            base_ref: git::CLI_FILES_BASE_REF.to_string(),
-        }
+        cli_files(&cli.files, cwd, exec_root)?
     };
     changed_files.apply_ignore_patterns(config.compiled_ignore_patterns());
-    changed_files
+    Ok((changed_files, warnings))
+}
+
+/// `--files` resolved against `exec_root`, plus warnings about dropped /
+/// missing paths. None inside it: the warnings go to stderr (the error
+/// stops every mode before it could show them) and Err (exit 2).
+fn cli_files(
+    paths: &[std::path::PathBuf],
+    cwd: &std::path::Path,
+    exec_root: &std::path::Path,
+) -> Result<(git::ChangedFiles, Vec<String>)> {
+    let git::CliFiles { files, warnings } = git::resolve_cli_files(cwd, exec_root, paths);
+    if files.is_empty() {
+        print_warnings(&warnings);
+        let root = exec_root.display();
+        let e = anyhow::anyhow!("no --files path is inside the project ({root})");
+        return Err(exit::ConfigError(e).into());
+    }
+    let base_ref = git::CLI_FILES_BASE_REF.to_string();
+    Ok((git::ChangedFiles { files, base_ref }, warnings))
+}
+
+/// Console modes' non-fatal warnings, on stderr (stdout stays the output)
+fn print_warnings(warnings: &[String]) {
+    for warning in warnings {
+        eprintln!("Warning: {warning}");
+    }
 }
 
 /// Local-mode execution root: the git repo root, or `cwd` (with a warning)
@@ -196,11 +218,9 @@ async fn run() -> Result<i32> {
 
     // Say checks were excluded: console modes on stderr (keeps --list stdout
     // clean), the TUI in its header.
+    let console = cli.list || cli.fix || simple_mode;
     let filter_notice = filter::describe(&cli.only, &cli.groups);
-    if let Some(notice) = filter_notice
-        .as_ref()
-        .filter(|_| cli.list || cli.fix || simple_mode)
-    {
+    if let Some(notice) = filter_notice.as_ref().filter(|_| console) {
         eprintln!("{notice}");
     }
 
@@ -212,7 +232,16 @@ async fn run() -> Result<i32> {
         ExecTarget::Local(_) => local_exec_root(&project_root),
         ExecTarget::Docker(_) => project_root.clone(),
     };
-    let changed_files = changed_files(&cli, &config, &cwd, &exec_root);
+    let (changed_files, files_warnings) = changed_files(&cli, &config, &cwd, &exec_root)?;
+    // Console modes print `--files` warnings now (a failing Docker preflight
+    // must not hide them), the TUI shows them in-app, first
+    let mut warnings = match console {
+        true => {
+            print_warnings(&files_warnings);
+            Vec::new()
+        }
+        false => files_warnings,
+    };
 
     // Result cache: skips checks unchanged since their last pass (keys read
     // the files under `exec_root`, where all their paths resolve; disabled
@@ -234,10 +263,8 @@ async fn run() -> Result<i32> {
 
     // Determine which checks to run, keyed for the cache (fix mode reuses it
     // only for the probe)
-    let checks::Selected {
-        checks: checks_to_run,
-        mut warnings,
-    } = checks::select_checks(&config, &changed_files, &exec_root, cache.keys_checks());
+    let selected = checks::select_checks(&config, &changed_files, &exec_root, cache.keys_checks());
+    let checks_to_run = selected.checks;
 
     // Docker preflight, fatal (exit 3) if commands would run in docker mode
     // but no container can start (daemon down, blank `volume_mount` section,
@@ -253,11 +280,10 @@ async fn run() -> Result<i32> {
     };
     let files = &changed_files.files;
     let preflight = preflight::run(&config, docker_needed, &exec_root, &checks_to_run, files);
-    warnings.extend(preflight.await?);
-    if cli.fix || simple_mode {
-        for warning in &warnings {
-            eprintln!("Warning: {warning}");
-        }
+    let later_warnings = [selected.warnings, preflight.await?].concat();
+    match console {
+        true => print_warnings(&later_warnings),
+        false => warnings.extend(later_warnings),
     }
 
     // Run fix mode if requested; passing fixes are verified against the
