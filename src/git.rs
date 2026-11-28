@@ -199,6 +199,7 @@ pub fn base_ref_candidates(git_config: &GitConfig) -> [String; 3] {
 /// Tries: `origin/{base_branch}`, `{base_branch}`, `{fallback_branch}`, and
 /// diffs against the first that exists. Lists committed, uncommitted and
 /// untracked files under `project_root` (the execution root), relative to it.
+/// Entries that are directories there (submodules, nested repos) are dropped.
 ///
 /// # Errors
 ///
@@ -254,8 +255,10 @@ fn changed_files_against_first(
     let committed = run_committed_diff(project_root, base_ref, executor)?;
     let uncommitted = run_uncommitted_diff(project_root, executor)?;
     let untracked = run_untracked_list(project_root, executor)?;
+    let mut files = union_paths([committed, uncommitted, untracked]);
+    drop_dirs(project_root, &mut files);
     Ok(ChangedFiles {
-        files: union_paths([committed, uncommitted, untracked]),
+        files,
         base_ref: base_ref.to_string(),
     })
 }
@@ -300,7 +303,8 @@ fn is_missing_ref(err: &anyhow::Error) -> bool {
 /// Get files staged in the git index (`git diff --cached`), for `--staged`.
 ///
 /// Only the index is read: no base ref, unstaged changes or untracked files.
-/// Paths as for [`detect_changes`]: under `project_root`, relative to it.
+/// Paths as for [`detect_changes`]: under `project_root`, relative to it,
+/// directories dropped.
 ///
 /// # Errors
 ///
@@ -327,6 +331,7 @@ pub fn get_staged_files_with_executor(
         .into_iter()
         .collect();
     files.retain(|f| !deleted.contains(f));
+    drop_dirs(project_root, &mut files);
     Ok(ChangedFiles {
         files,
         base_ref: STAGED_BASE_REF.to_string(),
@@ -388,6 +393,15 @@ fn list_paths(
     let out = executor.run_command(project_root, &args)?;
     let paths = out.split('\0').filter(|path| !path.is_empty());
     Ok(paths.map(str::to_string).collect())
+}
+
+/// Drops `paths` that are directories under `project_root`: diffs list a
+/// gitlink (submodule, `git add`ed nested repo) as one bare entry, which has
+/// no file to check or hash; its files belong to the other repo's CI. Same
+/// test as `watch::keep_paths` ([`Path::is_dir`]): a symlink to a directory
+/// is dropped, a path missing or unreadable on disk kept.
+fn drop_dirs(project_root: &Path, paths: &mut Vec<String>) {
+    paths.retain(|path| !project_root.join(path).is_dir());
 }
 
 /// `lists` concatenated, deduped in first-seen order
@@ -1138,6 +1152,59 @@ mod tests {
 
         let result = get_changed_files_with_executor(Path::new("/tmp"), "main", &mock).unwrap();
         assert_eq!(result.files, vec!["sub/a.rs"]);
+    }
+
+    /// Exec root holding directory `sub/` (a submodule / nested repo checkout)
+    /// and file `a.rs`
+    fn root_with_sub_dir() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("sub")).unwrap();
+        std::fs::write(root.path().join("a.rs"), "").unwrap();
+        root
+    }
+
+    #[test]
+    fn get_changed_files_drops_gitlink_dirs_from_the_diffs() {
+        let root = root_with_sub_dir();
+        let mut mock = mock_resolving();
+        // A submodule pointer bump (committed) and a dirty submodule
+        // (uncommitted) are both listed as a bare `sub`
+        mock.expect_run_command()
+            .withf(|_, args: &[String]| args.iter().any(|a| a == "--merge-base"))
+            .times(1)
+            .returning(|_, _| Ok("sub\0.gitmodules\0".to_string()));
+        mock.expect_run_command()
+            .withf(|_, args: &[String]| {
+                !args.iter().any(|a| a == "--merge-base") && args.iter().any(|a| a == DIFF_FILTER)
+            })
+            .times(1)
+            .returning(|_, _| Ok("a.rs\0sub\0gone.rs\0".to_string()));
+        mock.expect_run_command()
+            .withf(|_, args: &[String]| args.iter().any(|a| a == "ls-files"))
+            .times(1)
+            .returning(|_, _| Ok(String::new()));
+
+        let result = get_changed_files_with_executor(root.path(), "main", &mock).unwrap();
+        // Files kept in order; `gone.rs` is missing on disk: not a dir, kept
+        assert_eq!(result.files, vec![".gitmodules", "a.rs", "gone.rs"]);
+    }
+
+    #[test]
+    fn get_staged_files_drops_gitlink_dirs() {
+        let root = root_with_sub_dir();
+        let mut mock = MockGitExecutor::new();
+        // Staged submodule pointer bump, listed as a bare `sub`
+        mock.expect_run_command()
+            .withf(|_, args: &[String]| args.iter().any(|a| a == "--cached"))
+            .times(1)
+            .returning(|_, _| Ok(".gitmodules\0sub\0a.rs\0".to_string()));
+        mock.expect_run_command()
+            .withf(|_, args: &[String]| args.iter().any(|a| a == "--deleted"))
+            .times(1)
+            .returning(|_, _| Ok(String::new()));
+
+        let result = get_staged_files_with_executor(root.path(), &mock).unwrap();
+        assert_eq!(result.files, vec![".gitmodules", "a.rs"]);
     }
 
     #[test]

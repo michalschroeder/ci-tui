@@ -223,6 +223,8 @@ file_patterns:
 
 Change detection includes untracked files (new files not yet `git add`ed), excluding anything matching `.gitignore`. This matches the mental model "files I changed locally" — a brand-new source file is checked the moment it lands on disk. If a path needs to be excluded beyond `.gitignore`, add it to `ignore_patterns` below.
 
+Submodules and nested git repos never reach the changed files (default mode and `--staged`): git lists a submodule pointer bump, a dirty submodule or a nested repo as one directory entry, which is dropped. Their files belong to the other repo's CI.
+
 ## Ignore Patterns
 
 The `ignore_patterns` section excludes files from change detection.

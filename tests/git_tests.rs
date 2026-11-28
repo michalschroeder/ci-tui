@@ -537,6 +537,78 @@ checks:
         }
     }
 
+    /// [`commit`] of everything in submodule checkout `sub` after `change`
+    fn commit_in_sub(dir: &Path, change: &str) {
+        write(&dir.join("sub"), "lib.txt", change);
+        git(&dir.join("sub"), &["add", "-A"]);
+        commit(&dir.join("sub"), change);
+    }
+
+    /// [`base_repo`] with submodule `sub` (a clone of a fresh repo in `lib`)
+    /// committed on `main`; `lib` must outlive the returned repo
+    fn submodule_repo(lib: &tempfile::TempDir) -> tempfile::TempDir {
+        git(lib.path(), &["init", "-q", "-b", "main"]);
+        write(lib.path(), "lib.txt", "v1\n");
+        git(lib.path(), &["add", "."]);
+        commit(lib.path(), "lib");
+        let url = lib.path().to_str().unwrap();
+        base_repo(|dir| {
+            // Local clones are refused by default since git 2.38.1
+            let allow = ["-c", "protocol.file.allow=always"];
+            let add = ["submodule", "add", "-q", url, "sub"];
+            git(dir, &[&allow[..], &add[..]].concat());
+        })
+    }
+
+    /// `Changed files` section of `--list` output
+    fn listed_changed_files(out: &std::process::Output) -> String {
+        assert_code(out, exit::SUCCESS);
+        let stdout = stdout(out);
+        let start = stdout.find("Changed files").expect(&stdout);
+        let section = &stdout[start..];
+        section[..section.find("\n\n").unwrap_or(section.len())].to_string()
+    }
+
+    #[test]
+    fn submodule_dirs_are_not_changed_files() {
+        let lib = tempfile::TempDir::new().unwrap();
+        let tmp = submodule_repo(&lib);
+        let list = |dir: &Path| run_ci_tui_env(dir, &["--list", "--no-color"], &[]);
+        // Dirty submodule (uncommitted diff) next to an untracked file
+        write(&tmp.path().join("sub"), "lib.txt", "dirty\n");
+        write(tmp.path(), "x.rs", "\n");
+        let out = list(tmp.path());
+        assert_eq!(listed_changed_files(&out), "Changed files (1):\n  x.rs");
+
+        // Committed pointer bump and file, submodule dirty again
+        commit_feature(tmp.path(), |dir| commit_in_sub(dir, "v2\n"));
+        write(&tmp.path().join("sub"), "lib.txt", "dirty\n");
+        let out = list(tmp.path());
+        assert_eq!(listed_changed_files(&out), "Changed files (1):\n  x.rs");
+    }
+
+    #[test]
+    fn staged_submodule_and_nested_repo_dirs_are_not_changed_files() {
+        let lib = tempfile::TempDir::new().unwrap();
+        let tmp = submodule_repo(&lib);
+        let dir = tmp.path();
+        // Staged pointer bump, a `git add`ed nested repo, an ordinary file
+        commit_in_sub(dir, "v2\n");
+        git(dir, &["init", "-q", "inner"]);
+        write(&dir.join("inner"), "i.txt", "\n");
+        git(&dir.join("inner"), &["add", "."]);
+        commit(&dir.join("inner"), "inner");
+        write(dir, "y.rs", "\n");
+        let quiet = ["-c", "advice.addEmbeddedRepo=false"];
+        git(
+            dir,
+            &[&quiet[..], &["add", "sub", "inner", "y.rs"]].concat(),
+        );
+
+        let out = run_ci_tui_env(dir, &["--staged", "--list", "--no-color"], &[]);
+        assert_eq!(listed_changed_files(&out), "Changed files (1):\n  y.rs");
+    }
+
     #[test]
     fn staged_merge_conflict_reaches_its_check_once() {
         let tmp = base_repo(|dir| write(dir, "src/x.py", "base\n"));
