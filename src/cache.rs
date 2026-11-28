@@ -10,7 +10,7 @@
 //! all paths resolve: git lists changed files relative to it, `--files` are
 //! rewritten relative to it, test discovery finds tests there. Checks without
 //! concrete files (always-run, run-all, on-demand, skipped) or with a
-//! missing / unreadable file (e.g. a container path given to `--files`) get
+//! missing / unreadable file (e.g. a container-only path given to `--files`) get
 //! no key and are never cached. A pass is stored only if its key still
 //! matches when it finishes (files edited during the run are not cached).
 //!
@@ -461,7 +461,7 @@ mod tests {
     }
 
     // Edge case: a directory (e.g. a submodule path) cannot be read as a
-    // file; a missing one (e.g. a container path given to `--files`) must
+    // file; a missing one (e.g. a container-only path given to `--files`) must
     // not key on a constant
     #[rstest::rstest]
     #[case::directory("sub")]

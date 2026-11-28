@@ -13,7 +13,7 @@ use rstest::rstest;
 use std::path::{Path, PathBuf};
 
 mod common;
-use common::{assert_code, commit, git, in_git_hook, run_in, stderr, stdout, write};
+use common::{assert_changed, assert_code, commit, git, in_git_hook, list, run_in, stderr, write};
 
 // Edge case: docker-mode config in `svc/` matching project-relative sources
 const DOCKER_CONFIG: &str = r#"version: 2
@@ -78,19 +78,6 @@ fn dir(tmp: &tempfile::TempDir, dir: &str) -> PathBuf {
     tmp.path().join("repo").join(dir)
 }
 
-/// `--list` stdout of a run in `<tmp>/repo/<cwd>`, asserting exit 0
-fn list(tmp: &tempfile::TempDir, cwd: &str, extra: &[&str], env: &[(&str, &str)]) -> String {
-    let out = run_in(tmp, cwd, &[&["--list"], extra].concat(), env);
-    assert_code(&out, exit::SUCCESS);
-    stdout(&out)
-}
-
-/// The `--list` block naming `files` as the changed files
-fn changed_block(files: &[&str]) -> String {
-    let lines: String = files.iter().map(|f| format!("  {f}\n")).collect();
-    format!("Changed files ({}):\n{lines}", files.len())
-}
-
 #[rstest]
 #[case::config_dir("svc", &[])]
 #[case::below_config_dir("svc/src", &[])]
@@ -103,8 +90,7 @@ fn docker_subdir_lists_project_relative_files_under_it(
 
     let out = list(&tmp, cwd, &[], env);
 
-    let files = ["src/a.rs", "src/b.rs", "src/new.rs"];
-    assert!(out.contains(&changed_block(&files)), "{out}");
+    assert_changed(&out, &["src/a.rs", "src/b.rs", "src/new.rs"]);
     assert!(
         out.contains("file_pattern `rs` matched: src/a.rs, src/b.rs, src/new.rs"),
         "{out}"
@@ -159,7 +145,7 @@ fn docker_subdir_staged_lists_project_relative_files_under_it() {
 
     let out = list(&tmp, "svc", &["--staged"], &[]);
 
-    assert!(out.contains(&changed_block(&["src/b.rs"])), "{out}");
+    assert_changed(&out, &["src/b.rs"]);
 }
 
 #[rstest]
@@ -178,7 +164,7 @@ fn local_subdir_lists_repo_wide_repo_relative_files(#[case] env: &[(&str, &str)]
         "other/new.rs",
         "svc/src/new.rs",
     ];
-    assert!(out.contains(&changed_block(&files)), "{out}");
+    assert_changed(&out, &files);
 }
 
 #[test]
@@ -188,10 +174,7 @@ fn local_subdir_staged_lists_repo_relative_files() {
 
     let out = list(&tmp, "svc", &["--staged"], &[]);
 
-    assert!(
-        out.contains(&changed_block(&["root.rs", "svc/src/b.rs"])),
-        "{out}"
-    );
+    assert_changed(&out, &["root.rs", "svc/src/b.rs"]);
 }
 
 #[test]
