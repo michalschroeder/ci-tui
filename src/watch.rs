@@ -18,7 +18,7 @@ use crate::test_discovery::run_with_timeout;
 use anyhow::{Context, Result};
 use ignore::{DirEntry, WalkBuilder};
 use notify::event::{EventKind, ModifyKind};
-use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{PathOp, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -190,14 +190,19 @@ fn watchable(base: &Path, path: &Path) -> bool {
 
 /// Watch each of `dirs` non-recursively; one gone meanwhile is skipped
 fn add_watches(watcher: &mut RecommendedWatcher, dirs: &[PathBuf]) -> notify::Result<()> {
-    let mut paths = watcher.paths_mut();
-    for dir in dirs {
-        match paths.add(dir, RecursiveMode::NonRecursive) {
-            Err(e) if matches!(e.kind, notify::ErrorKind::PathNotFound) => {}
-            result => result?,
+    let mut ops: Vec<_> = dirs
+        .iter()
+        .map(|dir| PathOp::watch_non_recursive(dir.clone()))
+        .collect();
+    // The batch stops at the first failed op; a vanished dir is skipped and
+    // the rest retried
+    while let Err(e) = watcher.update_paths(ops) {
+        if e.origin.is_none() || !matches!(e.source.kind, notify::ErrorKind::PathNotFound) {
+            return Err(e.source);
         }
+        ops = e.remaining;
     }
-    paths.commit()
+    Ok(())
 }
 
 /// Watch the dirs `batch` created (and their subdirs) like the initial
