@@ -123,6 +123,7 @@ async fn all_fixes_pass_summary_is_clean() {
     let changed = ChangedFiles {
         files: vec!["src/main.rs".into()],
         base_ref: "main".into(),
+        ..Default::default()
     };
 
     let summary: FixSummary =
@@ -151,6 +152,7 @@ async fn failing_fix_recorded_in_summary() {
     let changed = ChangedFiles {
         files: vec!["src/main.rs".into()],
         base_ref: "main".into(),
+        ..Default::default()
     };
 
     let summary = run_with_executor(config, changed, "/app".into(), None, Arc::new(mock))
@@ -183,6 +185,7 @@ async fn skips_check_without_fix_command() {
     let changed = ChangedFiles {
         files: vec!["src/main.rs".into()],
         base_ref: "main".into(),
+        ..Default::default()
     };
 
     let summary = run_with_executor(config, changed, "/app".into(), None, Arc::new(mock))
@@ -201,6 +204,7 @@ async fn skips_fix_when_files_placeholder_has_no_matches() {
     let changed = ChangedFiles {
         files: vec!["README.md".into()],
         base_ref: "main".into(),
+        ..Default::default()
     };
 
     let summary = run_with_executor(config, changed, "/app".into(), None, Arc::new(mock))
@@ -215,6 +219,7 @@ fn main_rs_changed() -> ChangedFiles {
     ChangedFiles {
         files: vec!["src/main.rs".into()],
         base_ref: "main".into(),
+        ..Default::default()
     }
 }
 

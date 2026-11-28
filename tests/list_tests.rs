@@ -18,6 +18,7 @@ fn changed(files: &[&str], base_ref: &str) -> ChangedFiles {
     ChangedFiles {
         files: files.iter().map(|s| s.to_string()).collect(),
         base_ref: base_ref.to_string(),
+        ..Default::default()
     }
 }
 
@@ -146,6 +147,89 @@ fn test_discovery_found_tests_reason() {
     );
 }
 
+/// A deleted source discovers its tests; the reason marks it deleted
+#[test]
+fn test_discovery_from_a_deleted_source_reason() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(tmp.path().join("tests")).unwrap();
+    std::fs::write(tmp.path().join("tests/foo_test.rs"), "").unwrap();
+    let cf = ChangedFiles {
+        deleted: vec!["src/foo.rs".to_string()],
+        ..changed(&["src/bar.rs"], "main")
+    };
+    let explained = explain_checks(&rust_discovery_config(), &cf, tmp.path());
+    let e = find(&explained, "unit");
+    assert_eq!(e.decision, Some(Decision::Run));
+    assert_eq!(
+        e.reasons,
+        vec!["test_discovery `rust_src` (src/bar.rs, deleted: src/foo.rs): discovered tests: tests/foo_test.rs"]
+    );
+}
+
+/// D1 reasons: deleted matches named, with the no-files fallback when no
+/// existing file is left for `{files}`
+#[test]
+fn file_pattern_deleted_match_reasons() {
+    let config = checks_test_config();
+    let cf = ChangedFiles {
+        deleted: vec!["src/Gone.php".to_string()],
+        ..changed(&["config/a.yaml"], "main")
+    };
+    let explained = explain_checks(&config, &cf, Path::new("."));
+    let e = find(&explained, "php-lint");
+    assert_eq!(e.decision, Some(Decision::Skipped));
+    assert_eq!(
+        e.reasons,
+        vec!["file_pattern `php` matched deleted: src/Gone.php; command needs {files}"]
+    );
+
+    let cf = ChangedFiles {
+        deleted: vec!["src/Gone.php".to_string()],
+        ..changed(&["src/A.php"], "main")
+    };
+    let explained = explain_checks(&config, &cf, Path::new("."));
+    assert_eq!(
+        find(&explained, "php-lint").reasons,
+        vec!["file_pattern `php` matched: src/A.php; deleted: src/Gone.php"]
+    );
+}
+
+/// Matches `files_filter` dropped next to deleted ones: the dropped are
+/// the changed matches, not every match
+#[test]
+fn file_pattern_dropped_and_deleted_reason() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cf = ChangedFiles {
+        deleted: vec![FOO_TEST.to_string()],
+        ..changed(&FOO_FIXTURES, "main")
+    };
+    let explained = explain_checks(&php_files_filter_config(), &cf, tmp.path());
+    let unit = find(&explained, "unit");
+    assert_eq!(unit.decision, Some(Decision::Skipped));
+    assert_eq!(
+        unit.reasons[0],
+        format!(
+            "file_pattern `linter_tests`: every changed match dropped by files_filter; \
+             deleted: {FOO_TEST}; command needs {{files}}"
+        )
+    );
+}
+
+#[test]
+fn render_lists_deleted_files_after_changed_files() {
+    let cf = ChangedFiles {
+        deleted: vec!["src/Gone.php".to_string()],
+        ..changed(&["src/A.php"], "main")
+    };
+    let out = render_for(&cf, None);
+    assert!(
+        out.contains("Changed files (1):\n  src/A.php\nDeleted files (1):\n  src/Gone.php\n"),
+        "{out}"
+    );
+    let out = render_for(&changed(&["src/A.php"], "main"), None);
+    assert!(!out.contains("Deleted files"), "{out}");
+}
+
 #[test]
 fn test_discovery_grep_failure_reason_is_warning() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -248,7 +332,7 @@ fn files_filter_dropping_every_match_is_explained() {
     );
     let reasons = |fallback: &str| {
         vec![
-            format!("file_pattern `linter_tests`: every match dropped by files_filter; {fallback}"),
+            format!("file_pattern `linter_tests`: every changed match dropped by files_filter; {fallback}"),
             "test_discovery `linter_src`: no changed file matched".to_string(),
             dropped.clone(),
         ]
@@ -264,7 +348,7 @@ fn files_filter_dropping_every_match_is_explained() {
     assert_eq!(
         slow.reasons,
         vec![
-            "file_pattern `linter_tests`: every match dropped by files_filter".to_string(),
+            "file_pattern `linter_tests`: every changed match dropped by files_filter".to_string(),
             "test_discovery `linter_src`: no changed file matched".to_string(),
             dropped,
             ON_DEMAND_REASON.to_string(),
@@ -301,7 +385,7 @@ fn on_demand_config(with: fn(CheckBuilder) -> CheckBuilder) -> CiConfig {
     |c: CheckBuilder| c.with_file_pattern_trigger("rust_src").with_files_filter(r"_test\.rs$"),
     &["src/foo.rs"],
     &[
-        "file_pattern `rust_src`: every match dropped by files_filter",
+        "file_pattern `rust_src`: every changed match dropped by files_filter",
         "files_filter `_test\\.rs$` dropped: src/foo.rs",
     ]
 )]

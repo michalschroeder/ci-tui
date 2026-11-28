@@ -6,7 +6,7 @@
 //! - Building CheckToRun instances via new_check_to_run
 
 use crate::config::{CheckDefinition, CheckTriggers, CiConfig, TestDiscoveryConfig};
-use crate::git::ChangedFiles;
+use crate::git::{ChangedFiles, Matches};
 use crate::test_discovery;
 use regex::Regex;
 use std::collections::HashSet;
@@ -36,6 +36,7 @@ pub(super) fn new_check_to_run(
         resolved_command,
         resolved_fix_command,
         cache_key: None,
+        trigger_inputs: Vec::new(),
         selected_from: Default::default(),
     }
 }
@@ -48,26 +49,31 @@ pub(crate) fn process_check(
     check_id: &str,
     check: &CheckDefinition,
 ) -> Option<CheckToRun> {
+    let trigger_inputs = selection.trigger_inputs();
     let files = selection.into_check_files()?;
-    Some(new_check_to_run(check_id, check, group_name, files))
+    Some(CheckToRun {
+        trigger_inputs,
+        ..new_check_to_run(check_id, check, group_name, files)
+    })
 }
 
-/// Match changed files against a file pattern trigger
+/// Changed files and deletions matching file pattern `pattern_key` (none
+/// for an unknown key)
 pub(crate) fn match_file_pattern<'a>(
     config: &CiConfig,
     changed_files: &'a ChangedFiles,
     pattern_key: &str,
-) -> Vec<&'a str> {
+) -> Matches<'a> {
     config
         .get_compiled_file_pattern(pattern_key)
-        .map(|re| changed_files.filter_by_pattern(re))
+        .map(|re| changed_files.matching(re))
         .unwrap_or_default()
 }
 
 /// Outcome of evaluating a test_discovery trigger.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum DiscoveryOutcome {
-    /// source_pattern unknown, or no changed files matched it
+    /// source_pattern unknown, or no changed file or deletion matched it
     NoSources,
     /// Related test files were discovered
     TestsFound(Vec<String>),
@@ -77,9 +83,10 @@ pub(crate) enum DiscoveryOutcome {
     NoTestsSkip,
 }
 
-/// Evaluate a test_discovery trigger: matched source files, outcome, and
-/// discovery warnings (e.g. a failed `grep_search`). Discovered tests
-/// `filter` rejects are dropped before the outcome is decided.
+/// Evaluate a test_discovery trigger: matched source files (deleted ones
+/// too: their tests may still exist), outcome, and discovery warnings (e.g.
+/// a failed `grep_search`). Discovered tests `filter` rejects are dropped
+/// before the outcome is decided.
 pub(super) fn run_test_discovery<'a>(
     config: &CiConfig,
     changed_files: &'a ChangedFiles,
@@ -88,12 +95,16 @@ pub(super) fn run_test_discovery<'a>(
     check: &CheckDefinition,
     filter: Option<&Regex>,
 ) -> DiscoveryEval<'a> {
-    let sources = match_file_pattern(config, changed_files, &discovery.source_pattern);
-    let (outcome, warnings, filtered_out) = if sources.is_empty() {
+    let Matches {
+        present: sources,
+        deleted,
+    } = match_file_pattern(config, changed_files, &discovery.source_pattern);
+    let (outcome, warnings, filtered_out) = if sources.is_empty() && deleted.is_empty() {
         (DiscoveryOutcome::NoSources, Vec::new(), Vec::new())
     } else {
+        let all = [&sources[..], &deleted[..]].concat();
         let test_discovery::DiscoveredTests { tests, warnings } =
-            test_discovery::find_related_tests(&discovery.strategies, &sources, project_root);
+            test_discovery::find_related_tests(&discovery.strategies, &all, project_root);
         let (related_tests, filtered_out): (Vec<String>, Vec<String>) =
             tests.into_iter().partition(|test| keeps(filter, test));
         let outcome = if !related_tests.is_empty() {
@@ -108,6 +119,7 @@ pub(super) fn run_test_discovery<'a>(
     DiscoveryEval {
         config: discovery,
         sources,
+        deleted,
         outcome,
         warnings,
         filtered_out,
@@ -141,8 +153,9 @@ fn no_files_fallback(check: &CheckDefinition) -> CheckFiles {
 pub(crate) enum Selection<'a> {
     /// No `triggers`: runs unconditionally, unless `on_demand`
     AlwaysRun { on_demand: bool },
-    /// Result of evaluating the check's triggers
-    Triggered(TriggerEval<'a>),
+    /// Result of evaluating the check's triggers (boxed: far larger than
+    /// the other variant)
+    Triggered(Box<TriggerEval<'a>>),
 }
 
 impl<'a> Selection<'a> {
@@ -156,13 +169,13 @@ impl<'a> Selection<'a> {
             None => Self::AlwaysRun {
                 on_demand: check.on_demand,
             },
-            Some(triggers) => Self::Triggered(TriggerEval::evaluate(
+            Some(triggers) => Self::Triggered(Box::new(TriggerEval::evaluate(
                 config,
                 changed_files,
                 project_root,
                 triggers,
                 check,
-            )),
+            ))),
         }
     }
 
@@ -178,12 +191,30 @@ impl<'a> Selection<'a> {
     /// Non-fatal test discovery warnings (e.g. a failed `grep_search`).
     pub(crate) fn warnings(&self) -> &[String] {
         match self {
-            Self::Triggered(TriggerEval {
-                discovery: Some(discovery),
-                ..
-            }) => &discovery.warnings,
-            _ => &[],
+            Self::Triggered(eval) => eval.discovery.as_ref().map_or(&[], |d| &d.warnings),
+            Self::AlwaysRun { .. } => &[],
         }
+    }
+
+    /// Changed paths behind the triggers that are not in `{files}`:
+    /// discovery sources, `file_pattern` matches `files_filter` dropped,
+    /// then the deleted matches of either (deduplicated, in that order).
+    /// Matches kept for `{files}` are not repeated, but a discovery source
+    /// that is also kept is.
+    pub(crate) fn trigger_inputs(&self) -> Vec<String> {
+        let Self::Triggered(eval) = self else {
+            return Vec::new();
+        };
+        let (fp, discovery) = (eval.file_pattern.iter(), eval.discovery.iter());
+        let paths = (discovery.clone().flat_map(|d| &d.sources))
+            .chain(fp.clone().flat_map(|fp| &fp.dropped))
+            .chain(discovery.flat_map(|d| &d.deleted))
+            .chain(fp.flat_map(|fp| &fp.deleted));
+        let mut seen = HashSet::new();
+        paths
+            .filter(|path| seen.insert(**path))
+            .map(|path| path.to_string())
+            .collect()
     }
 
     /// Files state for the check; `None` drops it (empty `triggers` block).
@@ -219,6 +250,9 @@ pub(crate) struct FilePatternEval<'a> {
     pub kept: Vec<&'a str>,
     /// Changed files matching the pattern that `files_filter` dropped
     pub dropped: Vec<&'a str>,
+    /// Deleted paths matching the pattern: they fire the trigger like
+    /// `dropped`, never reach `{files}`
+    pub deleted: Vec<&'a str>,
 }
 
 impl<'a> FilePatternEval<'a> {
@@ -230,15 +264,19 @@ impl<'a> FilePatternEval<'a> {
         key: &'a str,
         filter: Option<&Regex>,
     ) -> Self {
-        let (kept, dropped) = match_file_pattern(config, changed_files, key)
-            .into_iter()
-            .partition(|f| keeps(filter, f));
-        Self { key, kept, dropped }
+        let Matches { present, deleted } = match_file_pattern(config, changed_files, key);
+        let (kept, dropped) = present.into_iter().partition(|f| keeps(filter, f));
+        Self {
+            key,
+            kept,
+            dropped,
+            deleted,
+        }
     }
 
-    /// True when no changed file matched the pattern
+    /// True when no changed file or deletion matched the pattern
     pub(crate) fn is_empty(&self) -> bool {
-        self.kept.is_empty() && self.dropped.is_empty()
+        self.kept.is_empty() && self.dropped.is_empty() && self.deleted.is_empty()
     }
 }
 
@@ -249,6 +287,9 @@ pub(crate) struct DiscoveryEval<'a> {
     pub config: &'a TestDiscoveryConfig,
     /// Changed files matching `source_pattern`
     pub sources: Vec<&'a str>,
+    /// Deleted paths matching `source_pattern`: tests are discovered for
+    /// them as for `sources`
+    pub deleted: Vec<&'a str>,
     pub outcome: DiscoveryOutcome,
     /// Non-fatal warnings (e.g. a failed `grep_search`)
     pub warnings: Vec<String>,
@@ -285,16 +326,16 @@ impl<'a> TriggerEval<'a> {
         }
     }
 
-    /// Fallback files state when `files_filter` dropped every `file_pattern`
-    /// match and `test_discovery` (if any) had no changed source: the trigger
-    /// fired but left nothing for `{files}` (see [`no_files_fallback`]).
-    /// `None` otherwise and for an `on_demand` check. Discovery without
-    /// tests applies the same fallback.
+    /// Fallback files state when the `file_pattern` matched only files
+    /// `files_filter` dropped or deleted paths, and `test_discovery` (if
+    /// any) had no changed source: the trigger fired but left nothing for
+    /// `{files}` (see [`no_files_fallback`]). `None` otherwise and for an
+    /// `on_demand` check. Discovery without tests applies the same fallback.
     pub(crate) fn filter_fallback(&self) -> Option<CheckFiles> {
         let emptied = self
             .file_pattern
             .as_ref()
-            .is_some_and(|fp| fp.kept.is_empty() && !fp.dropped.is_empty());
+            .is_some_and(|fp| fp.kept.is_empty() && !fp.is_empty());
         let no_sources = self
             .discovery
             .as_ref()
@@ -375,6 +416,7 @@ mod tests {
     #![allow(unused_imports, dead_code)]
 
     use super::*;
+    use crate::checks::Decision;
     use crate::config::{
         CheckDefinition, CheckTriggers, CiConfig, DockerConfig, FilePattern, GitConfig,
         PathMappingRule, TestDiscoveryConfig, TestDiscoveryStrategy,
@@ -450,6 +492,7 @@ mod tests {
         ChangedFiles {
             files: files.iter().map(|s| s.to_string()).collect(),
             base_ref: "main".to_string(),
+            ..Default::default()
         }
     }
 
@@ -474,7 +517,7 @@ mod tests {
             let cfg = base_config();
             let cf = changed(&["src/main.rs", "README.md", "lib/foo.rs"]);
             let out = match_file_pattern(&cfg, &cf, "rust");
-            assert_eq!(out, vec!["src/main.rs", "lib/foo.rs"]);
+            assert_eq!(out.present, vec!["src/main.rs", "lib/foo.rs"]);
         }
 
         #[test]
@@ -482,7 +525,7 @@ mod tests {
             let cfg = base_config();
             let cf = changed(&["src/main.rs"]);
             let out = match_file_pattern(&cfg, &cf, "nonexistent-key");
-            assert!(out.is_empty());
+            assert_eq!(out, Matches::default());
         }
 
         #[test]
@@ -490,7 +533,7 @@ mod tests {
             let cfg = base_config();
             let cf = changed(&["README.md", "doc.txt"]);
             let out = match_file_pattern(&cfg, &cf, "rust");
-            assert!(out.is_empty());
+            assert_eq!(out, Matches::default());
         }
 
         #[test]
@@ -498,7 +541,7 @@ mod tests {
             let cfg = base_config();
             let cf = changed(&[]);
             let out = match_file_pattern(&cfg, &cf, "rust");
-            assert!(out.is_empty());
+            assert_eq!(out, Matches::default());
         }
     }
 
@@ -822,6 +865,72 @@ mod tests {
             assert_eq!(run.files, CheckFiles::OnDemand);
             assert_eq!(run.decision(), crate::checks::Decision::OnDemand);
             assert_eq!(run.resolved_command, "slow");
+        }
+
+        /// `changed(files)` plus deleted paths `deleted`
+        fn with_deleted(files: &[&str], deleted: &[&str]) -> ChangedFiles {
+            ChangedFiles {
+                deleted: deleted.iter().map(|s| s.to_string()).collect(),
+                ..changed(files)
+            }
+        }
+
+        /// D1: a trigger only deletions fired takes the no-files fallback
+        /// (like a match `files_filter` dropped): full command without
+        /// `{files}`, else skipped
+        #[rstest::rstest]
+        #[case::run_all("cargo test", CheckFiles::RunAll, Decision::Run)]
+        #[case::needs_files("cargo check {files}", CheckFiles::SkippedNoMatch, Decision::Skipped)]
+        fn deletion_only_match_takes_the_no_files_fallback(
+            #[case] command: &str,
+            #[case] files: CheckFiles,
+            #[case] decision: Decision,
+        ) {
+            let def = mk_check(command, None, Some(triggers_file_pattern("rust")), false);
+            let cf = with_deleted(&["README.md"], &["src/gone.rs"]);
+            let run = process(&base_config(), &cf, Path::new("/tmp"), "g", "id", &def).unwrap();
+            assert_eq!(run.files, files);
+            assert_eq!(run.decision(), decision);
+        }
+
+        #[test]
+        fn deletions_fire_the_trigger_but_never_reach_files() {
+            let def = mk_check(
+                "cmd {files}",
+                None,
+                Some(triggers_file_pattern("rust")),
+                false,
+            );
+            let cf = with_deleted(&["src/a.rs"], &["src/gone.rs"]);
+            let eval = FilePatternEval::evaluate(&base_config(), &cf, "rust", None);
+            assert_eq!(
+                (eval.kept.clone(), eval.deleted.clone()),
+                (vec!["src/a.rs"], vec!["src/gone.rs"])
+            );
+
+            let run = process(&base_config(), &cf, Path::new("/tmp"), "g", "id", &def).unwrap();
+            assert_eq!(run.files, CheckFiles::Files(vec!["src/a.rs".to_string()]));
+            assert_eq!(run.resolved_command, "cmd src/a.rs");
+        }
+
+        /// A deleted source discovers tests as an existing one does; none
+        /// found: the no-tests fallback
+        #[rstest::rstest]
+        #[case::tests_found("src/foo.rs", "t {files}", CheckFiles::Files(vec!["tests/foo_test.rs".into()]))]
+        #[case::no_tests_run_all("src/bar.rs", "t", CheckFiles::RunAll)]
+        #[case::no_tests_skip("src/bar.rs", "t {files}", CheckFiles::SkippedNoMatch)]
+        fn deleted_source_takes_part_in_discovery(
+            #[case] deleted: &str,
+            #[case] command: &str,
+            #[case] files: CheckFiles,
+        ) {
+            let tmp = tempfile::TempDir::new().unwrap();
+            std::fs::create_dir_all(tmp.path().join("tests")).unwrap();
+            std::fs::write(tmp.path().join("tests/foo_test.rs"), "").unwrap();
+            let def = mk_check(command, None, Some(discovery()), false);
+            let cf = with_deleted(&[], &[deleted]);
+            let run = process(&base_config(), &cf, tmp.path(), "g", "id", &def).unwrap();
+            assert_eq!(run.files, files);
         }
     }
 }

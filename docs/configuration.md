@@ -406,6 +406,8 @@ Paths (and the `file_patterns` / test discovery rules matching them) are relativ
 
 **Auto-skip behavior:** If a command contains `{files}` but no files match the trigger pattern, CI-TUI automatically skips the check to prevent accidentally running against entire codebase.
 
+**Deleted files.** Paths deleted on the branch, in the working tree or in the index (anything git lists as changed that no longer exists on disk; a dangling symlink still exists) fire the triggers they match, but never go into `{files}`: a check whose only matches are deletions runs its full command if it has no `{files}`, else it is skipped (as when `files_filter` drops every match); with other matching files it runs on those only. A deleted `test_discovery` source discovers tests like an existing one. Deletions count for the result cache (deleting a matched file re-runs a cached check; a check only deletions triggered has no files to key on and is never cached), are listed under `Deleted files` in `--list` (each check's reason names its deleted matches), counted as `N files changed, M deleted` in `--simple` / `--fix` headers, `deleted_files` in the JSON report, and shown dimmed with a `−` marker in the TUI files panel (title `Files (N, M deleted)`). `ignore_patterns` apply to them too. `--files` paths are never treated as deletions (a missing one is kept as given). The old path of a rename is a deletion too (git's rename detection is turned off for listing, whatever `diff.renames` says), and so is a removed submodule or nested-repo gitlink: its path fires the triggers that match it.
+
 **Manual override:** Skipped checks remain visible in UI and can be manually triggered with 't' key.
 
 ## Triggers Configuration
@@ -447,6 +449,7 @@ triggers:
 - If every path is dropped, the trigger still fired: the check is skipped or runs its full command per [Handling No Tests Found](#handling-no-tests-found) (an `on_demand` check waits for `t` either way)
 - Also filters `{files}` of `fix_command` (TUI and `--fix`)
 - Dropped paths still count for the result cache: editing only a fixture re-runs the check
+- Deleted paths are not filtered: they never reach `{files}` anyway, and fire the trigger like dropped ones (see [Deleted files](#the-files-placeholder))
 - `--list` shows the dropped paths as a `files_filter` reason
 - Needs `file_pattern` or `test_discovery`; invalid regex or `files_filter` alone fails config load (exit 2)
 
@@ -593,7 +596,7 @@ Test discovery is a **heuristic**, not a dependency analysis. Know what it can a
 
 **`grep_search` is a content regex.** It finds tests that literally mention the changed file's name (via `{basename}` etc.). It misses tests that exercise your code through an interface, a factory, or a DI container without naming the concrete class — and it can over-match on common names (a file called `Client.php` will pull in every test mentioning "Client").
 
-**Renames and deletions.** A deleted source file maps to a test path that may still exist; a renamed file's old tests are not discovered.
+**Renames and deletions.** A deleted source file (also the old path of a rename) still discovers tests: its mapped test path or grep matches, if they still exist, run. A renamed file's old tests are discovered only through its old path.
 
 **What this means in practice:**
 
@@ -772,7 +775,7 @@ ci-tui --config ci-tui.yaml --staged --simple   # e.g. in .git/hooks/pre-commit
 ```
 
 Checks only files staged in the git index (`git diff --cached`):
-- Every change except deletions (`--diff-filter=d`): incl. file ↔ symlink type changes and unmerged paths
+- Every change type: incl. file ↔ symlink type changes and unmerged paths; a staged path missing on disk (staged `git rm`, or staged then deleted) is a deletion (fires triggers, never in `{files}`), a `git rm --cached` file still on disk a change
 - No base-branch diff, unstaged changes, or untracked files
 - Ignore patterns still apply
 - Headers show `vs --staged (git index)`; TUI refresh (`r` / `R`) re-reads the index

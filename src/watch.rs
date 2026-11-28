@@ -17,7 +17,7 @@ use crate::git::{ChangedFiles, CLI_FILES_BASE_REF};
 use crate::test_discovery::run_with_timeout;
 use anyhow::{Context, Result};
 use ignore::{DirEntry, WalkBuilder};
-use notify::event::{EventKind, ModifyKind};
+use notify::event::{EventKind, ModifyKind, RemoveKind};
 use notify::{PathOp, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -139,10 +139,13 @@ fn watch_loop(
     }
 }
 
-/// A file content / name change: create, modify (not metadata only), remove
+/// A file content / name change: create, modify (not metadata only), remove.
+/// Not a directory's removal (`rm -r`): its path is no file (gone, it would
+/// pass as a deletion); the removals of its files are saves.
 fn is_save(kind: &EventKind) -> bool {
     match kind {
         EventKind::Modify(ModifyKind::Metadata(_)) => false,
+        EventKind::Remove(RemoveKind::Folder) => false,
         EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_) => true,
         _ => false,
     }
@@ -330,15 +333,14 @@ fn gitignored(root: &Root, files: &[String]) -> Option<HashSet<String>> {
 }
 
 /// Checks the saved `files` select to run automatically (not on-demand or
-/// skipped); none for no files. Blocking: test discovery reads files.
+/// skipped); none for no files. A saved path gone from `exec_root` (a
+/// removal) is a deletion ([`ChangedFiles::listed`]): it fires triggers,
+/// never reaches `{files}`. Blocking: test discovery reads files.
 pub fn affected_checks(config: &CiConfig, files: Vec<String>, exec_root: &Path) -> Vec<CheckToRun> {
     if files.is_empty() {
         return Vec::new();
     }
-    let saved = ChangedFiles {
-        files,
-        base_ref: CLI_FILES_BASE_REF.to_string(),
-    };
+    let saved = ChangedFiles::listed(files, CLI_FILES_BASE_REF.to_string(), exec_root);
     let selected = select_checks(config, &saved, exec_root, false);
     let runs = |check: &CheckToRun| check.decision() == Decision::Run;
     selected.checks.into_iter().filter(runs).collect()
@@ -350,7 +352,7 @@ pub fn affected_checks(config: &CiConfig, files: Vec<String>, exec_root: &Path) 
 /// [`affected_checks`].
 pub fn watch_batch(config: &CiConfig, files: Vec<String>, root: &Path) -> WatchBatch {
     let with_inputs = |check: CheckToRun| SavedCheck {
-        saved: saved_inputs(&check, config, root),
+        saved: saved_inputs(&check, root),
         check,
     };
     let checks = affected_checks(config, files, root);
@@ -391,6 +393,47 @@ checks:
             path: path.to_path_buf(),
             git,
         }
+    }
+
+    /// #270: removing a directory (`rm -r`) is not a save of its path: its
+    /// files' removals are; a file removal (or an unknown kind) is
+    #[test]
+    fn test_folder_removal_is_no_save() {
+        assert!(!is_save(&EventKind::Remove(RemoveKind::Folder)));
+        assert!(is_save(&EventKind::Remove(RemoveKind::File)));
+        assert!(is_save(&EventKind::Remove(RemoveKind::Any)));
+    }
+
+    /// #270: a removed file is a deletion: it fires the triggers it matches
+    /// but never reaches `{files}`, so a `{files}` check left with nothing
+    /// is skipped (not re-run) and one without runs its full command
+    #[test]
+    fn test_removed_file_is_a_deletion() {
+        // Edge case: `all` runs its full command on PHP changes
+        let config: CiConfig = serde_yaml::from_str(
+            r#"
+version: 2
+runner: local
+git: { base_branch: main, fallback_branch: HEAD~1 }
+file_patterns:
+  php: { pattern: '\.php$' }
+checks:
+  fast:
+    checks:
+      lint: { name: Lint, command: "lint {files}", triggers: { file_pattern: php } }
+      all: { name: All, command: "all", triggers: { file_pattern: php } }
+"#,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+
+        let batch = watch_batch(&config, vec!["gone.php".to_string()], dir.path());
+
+        let ids: Vec<&str> = batch.checks.iter().map(|c| c.check.id()).collect();
+        assert_eq!(ids, ["all"], "lint has no file left: skipped");
+        let all = &batch.checks[0];
+        assert_eq!(all.check.files, crate::checks::CheckFiles::RunAll);
+        assert_eq!(all.saved, ["gone.php"], "the removal is its saved input");
     }
 
     /// `keep_paths` of `paths` under a fake root (no git: nothing gitignored)
@@ -761,6 +804,8 @@ checks:
         let sub = dir.path().canonicalize().unwrap().join("sub");
         std::fs::create_dir_all(sub.join("tests")).unwrap();
         std::fs::write(sub.join("tests/aTest.php"), "test").unwrap();
+        std::fs::create_dir_all(sub.join("src")).unwrap();
+        std::fs::write(sub.join("src/a.php"), "a").unwrap();
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&sub, &link).unwrap();
         let saved = ["src/a.php", "tests/aTest.php"].map(String::from);
@@ -775,6 +820,8 @@ checks:
     #[test]
     fn test_affected_checks_only_those_the_saves_select() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/A.php"), "a").unwrap();
         let files = vec!["src/A.php".to_string()];
 
         let checks = affected_checks(&config(), files, dir.path());

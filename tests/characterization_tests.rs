@@ -23,6 +23,7 @@ fn make_changed_files(files: Vec<&str>) -> ChangedFiles {
     ChangedFiles {
         files: files.into_iter().map(String::from).collect(),
         base_ref: "development".to_string(),
+        ..Default::default()
     }
 }
 

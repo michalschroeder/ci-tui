@@ -1023,8 +1023,7 @@ impl App {
         let Some(check) = self.checks.iter().find(|c| c.id() == check_id) else {
             return;
         };
-        let selected_from = &check.selected_from;
-        let paths = input_paths(check, &self.config, selected_from, root);
+        let paths = input_paths(check, root);
         let snapshot = paths.into_iter().map(hashed).collect();
         let reads_tree = !check.takes_file_list();
         self.run
@@ -2111,6 +2110,7 @@ checks:
                 None
             },
             cache_key: None,
+            trigger_inputs: Vec::new(),
             selected_from: Default::default(),
         }
     }
@@ -2120,6 +2120,7 @@ checks:
         let changed_files = ChangedFiles {
             files: vec!["src/Foo.php".to_string()],
             base_ref: "development".to_string(),
+            ..Default::default()
         };
         let checks = vec![
             make_check("php-lint", "fast", "PHP Lint", false, false),
@@ -3312,6 +3313,7 @@ checks:
         let changed_files = ChangedFiles {
             files: vec!["src/Foo.php".to_string()],
             base_ref: "development".to_string(),
+            ..Default::default()
         };
 
         // SkippedNoMatch + `{files}` command => skipped_no_files
@@ -3830,6 +3832,7 @@ checks:
         let files = ChangedFiles {
             files: vec!["new.php".to_string()],
             base_ref: "development".to_string(),
+            ..Default::default()
         };
 
         app.replace_check(files, check);

@@ -21,6 +21,7 @@
 use super::app::{App, PreCommandState, PreCommandStatus, SelectableItem, StatusKind};
 use crate::checks::{CheckFiles, Severity};
 use crate::cli::VERSION_INFO;
+use crate::report::deleted_suffix;
 use crate::runner::{CheckResult, CheckStatus};
 use crate::utils::time;
 use ansi_to_tui::IntoText;
@@ -629,8 +630,9 @@ fn header_segments(app: &App, status: HeaderStatus, elapsed: String) -> Vec<Head
         seg(
             HeaderPart::Files,
             format!(
-                "{} files vs {}",
-                app.changed_files.len(),
+                "{} files{} vs {}",
+                app.changed_files.files.len(),
+                deleted_suffix(&app.changed_files),
                 app.changed_files.base_ref
             ),
         ),
@@ -1101,34 +1103,43 @@ fn group_header_item(app: &App, group: &str, is_selected: bool) -> ListItem<'sta
     ]))
 }
 
+/// Marker of a deleted path in the files panel
+const DELETED_MARKER: &str = "− ";
+
+/// Changed files colored by type, then deleted paths dimmed behind
+/// [`DELETED_MARKER`]; the title counts deletions apart
 fn render_files_list(app: &App, frame: &mut Frame, area: Rect) {
     // Calculate available width (subtract 2 for borders, 1 for padding)
     let available_width = area.width.saturating_sub(3) as usize;
+    let changed = &app.changed_files;
 
-    let items: Vec<ListItem> = app
-        .changed_files
-        .files
-        .iter()
-        .map(|f| {
-            // Color by file type from config
-            let color_name = app.config.get_file_color(f);
-            let color = color_from_name(color_name);
-            let style = Style::default().fg(color);
-
-            // Smart path truncation: keep filename visible, truncate directory path
-            let display_name = truncate_path(f, available_width);
-
-            ListItem::new(Span::styled(display_name, style))
-        })
-        .collect();
+    let files = changed.files.iter().map(|f| {
+        // Color by file type from config
+        let color = color_from_name(app.config.get_file_color(f));
+        // Smart path truncation: keep filename visible, truncate directory path
+        let display_name = truncate_path(f, available_width);
+        ListItem::new(Span::styled(display_name, Style::default().fg(color)))
+    });
+    let deleted_width = available_width.saturating_sub(DELETED_MARKER.width());
+    let deleted = changed.deleted.iter().map(|f| {
+        let display_name = format!("{DELETED_MARKER}{}", truncate_path(f, deleted_width));
+        let style = Style::default().fg(Color::DarkGray);
+        ListItem::new(Span::styled(display_name, style))
+    });
+    let items: Vec<ListItem> = files.chain(deleted).collect();
 
     // Build legend from extensions actually present in changed files
     let legend_line = build_file_color_legend(app);
 
+    let title = format!(
+        " Files ({}{}) ",
+        changed.files.len(),
+        deleted_suffix(changed)
+    );
     let list = List::new(items).block(
         Block::default()
             .borders(Borders::ALL)
-            .title(format!(" Files ({}) ", app.changed_files.len()))
+            .title(title)
             .title_bottom(legend_line),
     );
 
@@ -2573,6 +2584,7 @@ mod tests {
         let changed_files = ChangedFiles {
             files: vec!["src/Foo.php".to_string()],
             base_ref: "development".to_string(),
+            ..Default::default()
         };
         let check = make_check("php-lint", "fast", "PHP Lint", false, false);
         let mut app = App::new(config, changed_files, vec![check], "main".to_string());
@@ -2764,17 +2776,24 @@ mod tests {
 
     /// Draw `app` at `width` x `height`, return the screen as text rows
     fn draw_screen(app: &mut App, width: u16, height: u16) -> String {
+        draw_buffer(app, width, height).1
+    }
+
+    /// Draw `app` at `width` x `height`, return the buffer and the screen
+    /// as text rows
+    fn draw_buffer(app: &mut App, width: u16, height: u16) -> (ratatui::buffer::Buffer, String) {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
         terminal.draw(|f| render(app, f)).expect("draw");
-        let buffer = terminal.backend().buffer();
-        (0..height)
+        let buffer = terminal.backend().buffer().clone();
+        let screen = (0..height)
             .map(|y| {
                 (0..width)
                     .map(|x| buffer[(x, y)].symbol())
                     .collect::<String>()
             })
             .collect::<Vec<_>>()
-            .join("\n")
+            .join("\n");
+        (buffer, screen)
     }
 
     #[test]
@@ -2795,6 +2814,32 @@ mod tests {
         }
         assert!(screen.contains("PHP Lint"), "panel title kept:\n{screen}");
         assert!(screen.contains("unzoom"), "footer hint:\n{screen}");
+    }
+
+    /// D2: deletions listed after the changed files, dimmed with a `−`
+    /// marker, counted apart in the panel title and the header
+    #[test]
+    fn test_files_panel_lists_deletions_dimmed_after_changed_files() {
+        let mut app = make_test_app();
+        app.changed_files.deleted = vec!["src/Gone.php".to_string()];
+        let (buffer, screen) = draw_buffer(&mut app, 100, 24);
+        let rows: Vec<&str> = screen.lines().collect();
+        assert!(screen.contains(" Files (1, 1 deleted) "), "{screen}");
+        assert!(
+            rows[0].contains("1 files, 1 deleted vs development"),
+            "{screen}"
+        );
+
+        let row_of = |text: &str| rows.iter().position(|r| r.contains(text));
+        let (Some(changed), Some(gone)) = (row_of("src/Foo.php"), row_of("− src/Gone.php"))
+        else {
+            panic!("both listed:\n{screen}");
+        };
+        assert!(gone > changed, "deletions after changed files:\n{screen}");
+        let col = rows[gone].find("src/Gone.php").unwrap();
+        let col = u16::try_from(rows[gone][..col].chars().count()).unwrap();
+        let cell = &buffer[(col, u16::try_from(gone).unwrap())];
+        assert_eq!(cell.fg, Color::DarkGray, "dimmed");
     }
 
     /// Guard: unzoomed layout keeps the panels
@@ -2865,6 +2910,7 @@ mod tests {
         let changed = ChangedFiles {
             files: vec![],
             base_ref: "development".to_string(),
+            ..Default::default()
         };
         let mut app = App::new(config, changed, vec![], "main".to_string());
         app.toggle_zoom();

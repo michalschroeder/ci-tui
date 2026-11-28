@@ -116,6 +116,7 @@ pub fn select_for_a_txt(config: &CiConfig, dir: &std::path::Path) -> Vec<CheckTo
     let changed = ChangedFiles {
         files: vec!["a.txt".into()],
         base_ref: "main".into(),
+        ..Default::default()
     };
     ci_tui::checks::determine_checks(config, &changed, dir)
 }
@@ -454,6 +455,7 @@ pub fn make_check_with_options(
             None
         },
         cache_key: None,
+        trigger_inputs: Vec::new(),
         selected_from: Default::default(),
     }
 }
@@ -522,6 +524,7 @@ pub fn make_exec_check(id: &str, command: &str, service: Option<&str>) -> CheckT
         resolved_command: command.to_string(),
         resolved_fix_command: None,
         cache_key: None,
+        trigger_inputs: Vec::new(),
         selected_from: Default::default(),
     }
 }
@@ -545,6 +548,7 @@ pub fn make_test_app_on_branch(branch: &str) -> App {
     let changed_files = ChangedFiles {
         files: vec!["src/main.rs".to_string(), "src/lib.rs".to_string()],
         base_ref: "main".to_string(),
+        ..Default::default()
     };
     let checks = vec![
         make_widget_check("clippy", "lint", "Clippy", false),
@@ -659,6 +663,7 @@ pub fn make_test_app_with_statuses(statuses: &[(CheckStatus, bool)]) -> App {
     let changed_files = ChangedFiles {
         files: vec!["src/main.rs".to_string(), "src/lib.rs".to_string()],
         base_ref: "main".to_string(),
+        ..Default::default()
     };
     let checks = statuses
         .iter()

@@ -109,8 +109,8 @@ pub async fn run(
     verify: Option<Vec<CheckToRun>>,
 ) -> Result<()> {
     cprintln!(
-        "\x1b[1mFix Mode\x1b[0m - {} files changed vs {}",
-        changed_files.len(),
+        "\x1b[1mFix Mode\x1b[0m - {} vs {}",
+        crate::report::changed_text(&changed_files),
         changed_files.base_ref
     );
     cprintln!();
@@ -654,6 +654,7 @@ mod tests {
         ChangedFiles {
             files: files.iter().map(|s| s.to_string()).collect(),
             base_ref: "main".into(),
+            ..Default::default()
         }
     }
 
@@ -687,6 +688,24 @@ mod tests {
 
     mod resolve_matching_files_tests {
         use super::*;
+
+        /// guard: deletions never reach a fix command; matched only by
+        /// deletions, a `{files}` fix has nothing to run (no preflight)
+        #[test]
+        fn deletions_never_reach_fix_commands() {
+            let cfg = cfg_with_pattern("rust", r"\.rs$");
+            let check = mk_check_with_triggers(Some(CheckTriggers {
+                file_pattern: Some("rust".into()),
+                ..Default::default()
+            }));
+            let deleted = |files: &[&str]| ChangedFiles {
+                deleted: vec!["src/gone.rs".into()],
+                ..changed(files)
+            };
+            let fix = resolve_check_fix(&cfg, &check, &deleted(&["src/a.rs"]));
+            assert_eq!(fix.as_deref(), Some("fix src/a.rs"));
+            assert_eq!(resolve_check_fix(&cfg, &check, &deleted(&[])), None);
+        }
 
         #[test]
         fn no_triggers_returns_all_files() {
