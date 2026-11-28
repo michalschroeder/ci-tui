@@ -200,7 +200,7 @@ Simple mode is auto-enabled when stdout is not a terminal, so `ci-tui` works as 
 
 ## How check selection works
 
-1. `git diff` against the base ref lists changed files, plus uncommitted and untracked files (minus `ignore_patterns`).
+1. `git diff` against the base ref lists changed files, plus uncommitted and untracked files (minus `ignore_patterns`). Submodules and nested repos are skipped (git lists them as directories): their files belong to the other repo's CI.
 2. A check with no `triggers` key always runs. A check with a `triggers` block but neither `file_pattern` nor `test_discovery` set never runs.
 3. `triggers.file_pattern` is matched against the list; if it's set and nothing matches, the check is skipped if the command uses `{files}`, else it becomes `t`-triggerable.
 4. `triggers.test_discovery` maps changed sources to test files; if none are found, it runs the full command if the command has no `{files}`, else it's skipped.
