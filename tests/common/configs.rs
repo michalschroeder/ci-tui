@@ -652,6 +652,49 @@ pub fn rust_grep_discovery_config(pattern: &str) -> CiConfig {
         .build()
 }
 
+/// One `{files}` check `c` (group `g`) discovering tests only by a
+/// `grep_search` over `tests/` with `pattern`, for changes matching
+/// `source_regex` (file pattern key `src`)
+#[allow(dead_code)]
+pub fn grep_only_discovery_config(source_regex: &str, pattern: &str) -> CiConfig {
+    let discovery = TestDiscoveryConfig {
+        source_pattern: "src".to_string(),
+        strategies: vec![TestDiscoveryStrategy::GrepSearch {
+            search_dirs: vec!["tests".to_string()],
+            pattern: pattern.to_string(),
+        }],
+    };
+    ConfigBuilder::new()
+        .with_file_pattern("src", source_regex, None)
+        .with_check(
+            "g",
+            "c",
+            CheckBuilder::new("C", "t {files}")
+                .with_test_discovery(discovery)
+                .build(),
+        )
+        .build()
+}
+
+/// YAML twin of [`grep_only_discovery_config`] (local runner, source pattern
+/// `^src/`) for tests that run the binary; `pattern` goes in single quotes
+#[allow(dead_code)]
+pub fn grep_only_discovery_yaml(pattern: &str) -> String {
+    let triggers =
+        "        triggers:\n          test_discovery:\n            source_pattern: src\n";
+    let strategy = format!(
+        "            strategies:\n              - {{type: grep_search, search_dirs: [tests], pattern: '{pattern}'}}\n"
+    );
+    format!(
+        "{YAML_HEAD}runner: local\n{}{triggers}{strategy}",
+        yaml_check("'t {files}'")
+    )
+    .replace(
+        "file_patterns: {}",
+        "file_patterns: {src: {pattern: '^src/'}}",
+    )
+}
+
 /// Config with test-discovery checks in group `tests`:
 /// - unit: `{files}` command
 /// - slow: `{files}` command, on_demand

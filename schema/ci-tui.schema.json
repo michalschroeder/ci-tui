@@ -600,7 +600,7 @@
           "type": "object",
           "properties": {
             "pattern": {
-              "description": "Regex pattern with placeholders: {basename}, {filename}, {extension}, {dirname}, {path}",
+              "description": "Rust regex matched per line (`^` / `$` per line), with placeholders\n{basename}, {filename}, {extension}, {dirname}, {path}; each value is\ninserted as an escaped literal group `(?-x:...)`. Validated at load.",
               "type": "string"
             },
             "search_dirs": {

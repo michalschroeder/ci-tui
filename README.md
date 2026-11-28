@@ -11,7 +11,7 @@ The usual loop is: push → wait for CI → red → fix → push again. Pre-comm
 `ci-tui` closes both gaps:
 
 - **Change-aware**: file-pattern triggers decide which checks run for this diff.
-- **Test discovery**: maps changed sources to their tests (`src/Foo.php` → `tests/FooTest.php`) or greps test dirs for references — so it runs the *related* tests, not the whole suite.
+- **Test discovery**: maps changed sources to their tests (`src/Foo.php` → `tests/FooTest.php`) or searches test dirs for references — so it runs the *related* tests, not the whole suite.
 - **CI parity**: checks execute in your compose service's container (`docker exec` when it runs, `docker compose run` when not). Green here predicts green in CI.
 
 ## Features
@@ -206,7 +206,7 @@ Simple mode is auto-enabled when stdout is not a terminal, so `ci-tui` works as 
 4. `triggers.test_discovery` maps changed sources to test files; if none are found, it runs the full command if the command has no `{files}`, else it's skipped.
 5. `on_demand: true` overrides 2–4 (except the never-running empty `triggers` block): the check never runs automatically, nor in `--simple`, whatever its triggers match; press `t` to run its full command (`{files}` empty).
 
-Test discovery is heuristic (path conventions + grep) — it does not do dependency analysis, so a passing run is a fast pre-push signal, not a replacement for full CI. See [limitations](docs/configuration.md#test-discovery-limitations).
+Test discovery is heuristic (path conventions + content regex) — it does not do dependency analysis, so a passing run is a fast pre-push signal, not a replacement for full CI. See [limitations](docs/configuration.md#test-discovery-limitations).
 
 ## Development
 

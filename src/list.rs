@@ -62,14 +62,13 @@ pub fn explain_checks_cached(
 ) -> Vec<CheckExplanation> {
     let mut checks = Vec::new();
     let mut explained: Vec<CheckExplanation> = config
-        .groups()
-        .flat_map(|(group, g)| g.checks.iter().map(move |(id, check)| (group, id, check)))
+        .iter_checks()
         .map(|(group, id, check)| {
             let (reasons, to_run) =
                 explain(config, changed_files, project_root, (group, id), check);
             let explanation = CheckExplanation {
                 group: group.to_string(),
-                id: id.clone(),
+                id: id.to_string(),
                 name: check.name.clone(),
                 decision: to_run.as_ref().map(CheckToRun::decision),
                 reasons,

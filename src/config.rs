@@ -803,7 +803,9 @@ pub enum TestDiscoveryStrategy {
     GrepSearch {
         /// Directories to search in
         search_dirs: Vec<String>,
-        /// Regex pattern with placeholders: {basename}, {filename}, {extension}, {dirname}, {path}
+        /// Rust regex matched per line (`^` / `$` per line), with placeholders
+        /// {basename}, {filename}, {extension}, {dirname}, {path}; each value is
+        /// inserted as an escaped literal group `(?-x:...)`. Validated at load.
         pattern: String,
     },
 }
@@ -886,6 +888,20 @@ fn compile_ignore_patterns(patterns: &[String]) -> Result<Vec<Regex>> {
         .iter()
         .map(|p| Regex::new(p).with_context(|| format!("invalid regex in ignore_patterns: '{p}'")))
         .collect()
+}
+
+/// `grep_search` patterns of `check`'s test discovery, with their strategy index
+fn grep_patterns(check: &CheckDefinition) -> impl Iterator<Item = (usize, &str)> {
+    let discovery = check
+        .triggers
+        .iter()
+        .filter_map(|t| t.test_discovery.as_ref());
+    discovery
+        .flat_map(|d| d.strategies.iter().enumerate())
+        .filter_map(|(i, strategy)| match strategy {
+            TestDiscoveryStrategy::GrepSearch { pattern, .. } => Some((i, pattern.as_str())),
+            TestDiscoveryStrategy::PathMapping { .. } => None,
+        })
 }
 
 /// First pattern key referenced by `triggers` that is missing from `patterns`,
@@ -1159,6 +1175,7 @@ impl CiConfig {
         self.check_pattern_references()?;
         self.check_files_filter_scope()?;
         self.check_unique_ids()?;
+        self.check_discovery_patterns()?;
         let _ = self
             .compiled_file_patterns
             .set(compile_file_patterns(&self.file_patterns)?);
@@ -1185,18 +1202,32 @@ impl CiConfig {
     /// Every `triggers.file_pattern` / `test_discovery.source_pattern` must name a
     /// key in `file_patterns`; otherwise the check would be silently skipped.
     fn check_pattern_references(&self) -> Result<()> {
-        let dangling = self
-            .checks
-            .iter()
-            .flat_map(|(g, group)| group.checks.iter().map(move |(c, check)| (g, c, check)))
-            .find_map(|(g, c, check)| {
-                let (field, key) =
-                    dangling_pattern_ref(check.triggers.as_ref()?, &self.file_patterns)?;
+        let dangling = self.iter_checks().find_map(|(g, c, check)| {
+            let (field, key) = dangling_pattern_ref(check.triggers.as_ref()?, &self.file_patterns)?;
+            Some(format!(
+                "checks.{g}.checks.{c}.triggers.{field}: unknown file pattern '{key}'"
+            ))
+        });
+        match dangling {
+            Some(msg) => bail!(msg),
+            None => Ok(()),
+        }
+    }
+
+    /// Every `grep_search` pattern must compile with its placeholders filled
+    /// ([`crate::test_discovery::validate_pattern`]): a typo fails the load
+    /// instead of warning on every run.
+    fn check_discovery_patterns(&self) -> Result<()> {
+        let invalid = self
+            .iter_checks()
+            .flat_map(|(g, c, check)| grep_patterns(check).map(move |(i, p)| (g, c, i, p)))
+            .find_map(|(g, c, i, pattern)| {
+                let cause = crate::test_discovery::validate_pattern(pattern).err()?;
                 Some(format!(
-                    "checks.{g}.checks.{c}.triggers.{field}: unknown file pattern '{key}'"
+                    "checks.{g}.checks.{c}.triggers.test_discovery.strategies[{i}].pattern: invalid regex '{pattern}': {cause}"
                 ))
             });
-        match dangling {
+        match invalid {
             Some(msg) => bail!(msg),
             None => Ok(()),
         }
@@ -1205,13 +1236,9 @@ impl CiConfig {
     /// `files_filter` filters `file_pattern` / `test_discovery` files: alone it
     /// would silently drop the check (empty triggers block).
     fn check_files_filter_scope(&self) -> Result<()> {
-        let orphan = self
-            .checks
-            .iter()
-            .flat_map(|(g, group)| group.checks.iter().map(move |(c, check)| (g, c, check)))
-            .find(|(_, _, check)| {
-                (check.triggers.as_ref()).is_some_and(CheckTriggers::files_filter_alone)
-            });
+        let orphan = self.iter_checks().find(|(_, _, check)| {
+            (check.triggers.as_ref()).is_some_and(CheckTriggers::files_filter_alone)
+        });
         match orphan {
             Some((g, c, _)) => bail!(
                 "checks.{g}.checks.{c}.triggers.files_filter: needs `file_pattern` or `test_discovery` (it filters their files)"
@@ -1225,10 +1252,8 @@ impl CiConfig {
     fn check_unique_ids(&self) -> Result<()> {
         let mut groups: HashMap<&str, &str> = HashMap::new();
         let duplicate = self
-            .checks
-            .iter()
-            .flat_map(|(g, group)| group.checks.keys().map(move |c| (g, c)))
-            .find_map(|(g, c)| Some((c, groups.insert(c, g)?, g)));
+            .iter_checks()
+            .find_map(|(g, c, _)| Some((c, groups.insert(c, g)?, g)));
         match duplicate {
             Some((c, first, g)) => {
                 bail!("check id `{c}` is defined in groups `{first}` and `{g}`: ids must be unique")
@@ -1300,6 +1325,16 @@ impl CiConfig {
     /// Iterate over groups in execution order
     pub fn groups(&self) -> impl Iterator<Item = (&str, &GroupConfig)> {
         self.checks.iter().map(|(k, v)| (k.as_str(), v))
+    }
+
+    /// Every check as `(group, id, check)`, in config order
+    pub fn iter_checks(&self) -> impl Iterator<Item = (&str, &str, &CheckDefinition)> {
+        self.groups().flat_map(|(g, group)| {
+            group
+                .checks
+                .iter()
+                .map(move |(c, check)| (g, c.as_str(), check))
+        })
     }
 
     /// Max concurrent checks in parallel `group` (see [`parallel_limit`])
@@ -2975,6 +3010,65 @@ checks:
             let msg = format!("{:#}", load_config(tmp.path()).unwrap_err());
             assert!(msg.contains(path), "error should name `{path}`: {msg}");
             assert!(msg.contains("duration"), "error should explain: {msg}");
+        }
+    }
+
+    mod test_discovery_pattern {
+        use super::*;
+        use std::io::Write;
+
+        /// Local-mode config: check `c` in group `g`, discovery from `src`
+        /// with a `path_mapping` strategy, then `grep_search` with `pattern`
+        /// (a raw YAML scalar) at `strategies[1]`.
+        fn load(pattern: &str) -> Result<CiConfig> {
+            let yaml = format!(
+                r#"version: 2
+runner: local
+git: {{base_branch: main, fallback_branch: HEAD~1}}
+file_patterns: {{src: {{pattern: '^src/'}}}}
+checks:
+  g:
+    checks:
+      c:
+        name: C
+        command: 't {{files}}'
+        triggers:
+          test_discovery:
+            source_pattern: src
+            strategies:
+              - {{type: path_mapping, rules: []}}
+              - {{type: grep_search, search_dirs: [tests], pattern: {pattern}}}
+"#
+            );
+            let mut tmp = tempfile::NamedTempFile::new().unwrap();
+            tmp.write_all(yaml.as_bytes()).unwrap();
+            load_config(tmp.path())
+        }
+
+        /// Unit-level cases live in `test_discovery`; this is the load path
+        #[rstest]
+        #[case::unclosed_group(r"'class (Foo|{basename}Test'", "class (Foo|{basename}Test")]
+        #[case::escaped_placeholder_brace(r"'\{basename}'", r"\{basename}")]
+        fn invalid_regex_fails_load_naming_check_and_pattern(
+            #[case] yaml: &str,
+            #[case] pattern: &str,
+        ) {
+            let err = load(yaml).unwrap_err();
+            assert_eq!(crate::exit::code_for(&err), crate::exit::CONFIG_ERROR);
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("checks.g.checks.c.triggers.test_discovery.strategies[1]"),
+                "{msg}"
+            );
+            assert!(
+                msg.contains(&format!("invalid regex '{pattern}': ")),
+                "{msg}"
+            );
+        }
+
+        #[test]
+        fn valid_regex_loads() {
+            load(r"'class\s+\w*{basename}Test'").unwrap();
         }
     }
 

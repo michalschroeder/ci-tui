@@ -13,6 +13,7 @@ use common::configs::{
     checks_test_config, php_files_filter_config, rust_grep_discovery_config, CheckBuilder,
     ConfigBuilder, FOO_FIXTURES, FOO_TEST,
 };
+use common::write_unreadable;
 
 // ============================================================================
 // Helper Functions
@@ -385,11 +386,14 @@ fn test_group_order_matches_config_definition_order() {
 
 #[test]
 fn test_grep_failure_is_warning_and_other_strategies_still_find_tests() {
-    // `\(` is an unmatched group in grep BRE -> grep exits 2
-    let config = rust_grep_discovery_config(r"\({basename}");
+    // The grep pattern matches nothing: path_mapping alone finds the test
+    let config = rust_grep_discovery_config("never {basename}");
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(root.path().join("tests")).unwrap();
     std::fs::write(root.path().join("tests/foo_test.rs"), "foo").unwrap();
+    if !write_unreadable(root.path(), "tests/locked.rs") {
+        return; // root reads it anyway
+    }
 
     let selected = select_checks(
         &config,
@@ -406,7 +410,8 @@ fn test_grep_failure_is_warning_and_other_strategies_still_find_tests() {
     // Both checks hit the same failure; reported once
     assert_eq!(selected.warnings.len(), 1, "{:?}", selected.warnings);
     assert!(
-        selected.warnings[0].starts_with("test discovery: grep in `tests` failed: exit status 2"),
+        selected.warnings[0]
+            .starts_with("test discovery: search in `tests` failed: locked.rs: Permission denied"),
         "{}",
         selected.warnings[0]
     );
