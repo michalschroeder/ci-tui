@@ -3704,7 +3704,11 @@ mod tests {
     #[rstest::rstest]
     #[case::stdout_only("diff in a.rs\n", "", "✗ fmt\n  diff in a.rs\n")]
     #[case::stderr_only("", "error: bad\n", "✗ fmt\n  error: bad\n")]
-    #[case::both("diff in a.rs\n", "error: bad\n", "✗ fmt\n  diff in a.rs\n  error: bad\n")]
+    #[case::both(
+        "diff in a.rs\n",
+        "error: bad\n",
+        "✗ fmt\n  diff in a.rs\n  error: bad\n"
+    )]
     fn test_fix_all_previews_stdout_and_stderr(
         #[case] stdout: &str,
         #[case] stderr: &str,

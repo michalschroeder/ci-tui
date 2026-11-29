@@ -576,7 +576,11 @@ mod tests {
     #[rstest::rstest]
     #[case::stdout_only("diff in a.rs\ndiff in b.rs", "", "  diff in a.rs\n  diff in b.rs\n")]
     #[case::stderr_only("", "error: bad syntax", "  error: bad syntax\n")]
-    #[case::both("diff in a.rs", "error: bad syntax", "  diff in a.rs\n  error: bad syntax\n")]
+    #[case::both(
+        "diff in a.rs",
+        "error: bad syntax",
+        "  diff in a.rs\n  error: bad syntax\n"
+    )]
     fn test_failed_fix_result_shows_both_streams(
         #[case] stdout: &str,
         #[case] stderr: &str,

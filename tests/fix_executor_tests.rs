@@ -48,11 +48,12 @@ async fn failed_fix_keeps_stdout_and_stderr(
     #[case] stderr: &'static str,
 ) {
     let mut mock = MockCommandExecutor::new();
-    mock.expect_execute().returning(move |_, _, _| CommandOutput {
-        success: false,
-        stdout: stdout.into(),
-        stderr: stderr.into(),
-    });
+    mock.expect_execute()
+        .returning(move |_, _, _| CommandOutput {
+            success: false,
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        });
     let result = image_fix(&mock).await;
     assert_eq!(result.status, CheckStatus::Failed);
     assert_eq!(result.output, stdout);
