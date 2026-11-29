@@ -15,7 +15,7 @@ use std::time::Duration;
 mod common;
 use common::configs::{on_failure_groups, G1_ABORTED, G1_FAILED, YAML_HEAD};
 use common::{
-    assert_code, collect_events, finished, load, make_exec_check, make_on_demand_check, run_config,
+    assert_code, finished, load, make_exec_check, make_on_demand_check, run_collecting, run_config,
     skipped_reason, stdout,
 };
 
@@ -63,8 +63,7 @@ async fn run_two_groups(config: CiConfig) -> Vec<RunnerEvent> {
     let runner =
         CheckRunner::with_executor(config, Path::new("/tmp"), Arc::new(RealCommandExecutor));
     let (tx, rx) = tokio::sync::mpsc::channel(100);
-    runner.run_checks(vec![c1, od, c2], tx).await.unwrap();
-    collect_events(rx).await
+    run_collecting(runner.run_checks(vec![c1, od, c2], tx), rx).await
 }
 
 fn started(events: &[RunnerEvent], id: &str) -> bool {

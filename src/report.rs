@@ -156,6 +156,12 @@ pub struct Summary {
     pub skipped: usize,
     /// Selected checks waiting for a manual trigger
     pub on_demand: usize,
+    /// Selected checks that would have run but have no result: a stdout
+    /// write error (closed pipe, full disk) stopped the run before them
+    /// ([`Summary::cut_off`]); not in `total`, listed with status `not_run`
+    pub not_run: usize,
+    /// A stdout write error stopped the run: the results are partial
+    pub incomplete: bool,
     /// JUnit `skipped`, not in the JSON summary
     #[serde(skip)]
     pub cancelled: usize,
@@ -190,7 +196,33 @@ impl Summary {
         }
         summary
     }
+
+    /// This summary for a run a stdout write error stopped before it ended:
+    /// `incomplete`, `not_run` counting [`not_run_checks`]
+    pub fn cut_off(self, checks: &[CheckToRun], results: &[CheckResult]) -> Self {
+        Self {
+            not_run: not_run_checks(checks, results).count(),
+            incomplete: true,
+            ..self
+        }
+    }
 }
+
+/// Selected checks that would have run ([`Decision::Run`]) without a
+/// result in `results`
+pub fn not_run_checks<'a>(
+    checks: &'a [CheckToRun],
+    results: &'a [CheckResult],
+) -> impl Iterator<Item = &'a CheckToRun> {
+    let has_result = |c: &CheckToRun| results.iter().any(|r| r.check_id == c.id());
+    checks
+        .iter()
+        .filter(move |c| c.decision() == Decision::Run && !has_result(c))
+}
+
+/// JUnit `<skipped>` message (JSON: status `not_run`) of a check a stdout
+/// write error kept from running
+const NOT_RUN_MESSAGE: &str = "not run: stdout failed before it ran";
 
 /// Console header count of `changed`: `N files changed`, plus `, M
 /// deleted` when git listed deletions
@@ -281,8 +313,30 @@ impl Report<'_> {
         self.check(result).map_or("", CheckToRun::group)
     }
 
-    /// Pretty-printed JSON document, newline-terminated
+    /// Checks a stdout write error kept from running ([`not_run_checks`]
+    /// of an `incomplete` run; none otherwise)
+    fn not_run(&self) -> Vec<&CheckToRun> {
+        match self.summary.incomplete {
+            true => not_run_checks(self.checks, self.results).collect(),
+            false => Vec::new(),
+        }
+    }
+
+    /// Pretty-printed JSON document, newline-terminated; checks without a
+    /// result in an `incomplete` run follow the results as `not_run`
     pub fn json(&self) -> String {
+        let not_run = self.not_run().into_iter().map(|c| JsonCheck {
+            id: c.id(),
+            name: c.name(),
+            group: c.group(),
+            status: "not_run",
+            allow_failure: c.allow_failure(),
+            duration_ms: 0,
+            cached: false,
+            output: Cow::Borrowed(""),
+            error_output: Cow::Borrowed(""),
+            fix_command: c.resolved_fix_command.as_deref(),
+        });
         let checks = self.results.iter().map(|r| {
             let check = self.check(r);
             JsonCheck {
@@ -309,7 +363,7 @@ impl Report<'_> {
             deleted_files: self.deleted_files,
             duration_ms: self.duration_ms,
             summary: &self.summary,
-            checks: checks.collect(),
+            checks: checks.chain(not_run).collect(),
         };
         let mut doc = serde_json::to_string_pretty(&report).expect("report serializes");
         doc.push('\n');
@@ -319,7 +373,8 @@ impl Report<'_> {
     /// JUnit XML document: one `<testsuite>` per group (in run order), one
     /// `<testcase>` per result; failures / timeouts carry `<failure>` with
     /// the output (`<skipped message="allowed failure: ..">` for
-    /// `allow_failure` checks), cancelled checks `<skipped/>`
+    /// `allow_failure` checks), cancelled checks `<skipped/>`; checks
+    /// without a result in an `incomplete` run follow, skipped as not run
     pub fn junit(&self) -> String {
         let mut buf = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
         let _ = writeln!(
@@ -331,6 +386,10 @@ impl Report<'_> {
         // Results arrive group by group
         for results in self.results.chunk_by(|a, b| self.group(a) == self.group(b)) {
             write_testsuite(&mut buf, self.checks, self.group(&results[0]), results);
+        }
+        let not_run = self.not_run();
+        for checks in not_run.chunk_by(|a, b| a.group() == b.group()) {
+            write_not_run_testsuite(&mut buf, checks);
         }
         buf.push_str("</testsuites>\n");
         buf
@@ -390,6 +449,25 @@ fn write_testsuite(buf: &mut String, checks: &[CheckToRun], group: &str, results
     buf.push_str("  </testsuite>\n");
 }
 
+/// One `<testsuite>` element for `checks` (one group) a stdout write error
+/// kept from running: each skipped as not run
+fn write_not_run_testsuite(buf: &mut String, checks: &[&CheckToRun]) {
+    let group = xml(checks[0].group());
+    let n = checks.len();
+    let _ = writeln!(
+        buf,
+        "  <testsuite name=\"{group}\" tests=\"{n}\" failures=\"0\" errors=\"0\" skipped=\"{n}\" time=\"0.000\">"
+    );
+    for check in checks {
+        let _ = writeln!(
+            buf,
+            "    <testcase name=\"{}\" classname=\"{group}\" time=\"0.000\">\n      <skipped message=\"{NOT_RUN_MESSAGE}\"/>\n    </testcase>",
+            xml(check.id())
+        );
+    }
+    buf.push_str("  </testsuite>\n");
+}
+
 /// One `<testcase>` element for `result` in `group`; a
 /// [`Severity::Warning`] failure is skipped, not failed
 fn write_testcase(buf: &mut String, group: &str, result: &CheckResult, severity: Severity) {
@@ -419,14 +497,14 @@ fn write_testcase(buf: &mut String, group: &str, result: &CheckResult, severity:
 }
 
 /// JUnit `tests` / `failures` / `errors` / `skipped` attributes; no check
-/// counts as an error (that is for broken test harnesses), cancelled ones
-/// and allowed failures are skipped
+/// counts as an error (that is for broken test harnesses), cancelled ones,
+/// allowed failures and checks not run (`not_run`) are skipped
 fn counts(summary: &Summary) -> String {
     format!(
         "tests=\"{}\" failures=\"{}\" errors=\"0\" skipped=\"{}\"",
-        summary.total,
+        summary.total + summary.not_run,
         summary.failed,
-        summary.cancelled + summary.warnings
+        summary.cancelled + summary.warnings + summary.not_run
     )
 }
 
@@ -629,7 +707,7 @@ mod tests {
         assert_eq!(doc["duration_ms"], 5000);
         assert_eq!(
             doc["summary"],
-            serde_json::json!({"total": 3, "passed": 1, "failed": 2, "warnings": 0, "cached": 1, "skipped": 0, "on_demand": 0})
+            serde_json::json!({"total": 3, "passed": 1, "failed": 2, "warnings": 0, "cached": 1, "skipped": 0, "on_demand": 0, "not_run": 0, "incomplete": false})
         );
         let lint = &doc["checks"][0];
         assert_eq!(lint["id"], "lint");
@@ -646,6 +724,73 @@ mod tests {
         assert_eq!(doc["checks"][1]["status"], "passed");
         assert_eq!(doc["checks"][1]["fix_command"], serde_json::Value::Null);
         assert_eq!(doc["checks"][2]["status"], "timed_out");
+    }
+
+    /// [`fixture`] cut off by a stdout write error after `lint`: `fmt` and
+    /// `test` have no result
+    fn cut_off_report<'a>(checks: &'a [CheckToRun], results: &'a [CheckResult]) -> Report<'a> {
+        let results = &results[..1];
+        Report {
+            summary: Summary::of(checks, results).cut_off(checks, results),
+            ..report(checks, results)
+        }
+    }
+
+    #[test]
+    fn test_json_lists_checks_a_cut_left_without_result() {
+        let (checks, results) = fixture();
+        let doc: serde_json::Value =
+            serde_json::from_str(&cut_off_report(&checks, &results).json()).unwrap();
+        assert_eq!(doc["summary"]["incomplete"], true);
+        assert_eq!(doc["summary"]["not_run"], 2);
+        // Exit-code counts from the results only
+        assert_eq!(doc["summary"]["total"], 1);
+        assert_eq!(doc["summary"]["failed"], 1);
+        let ids_status: Vec<(&str, &str)> = doc["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["id"].as_str().unwrap(), c["status"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            ids_status,
+            [("lint", "failed"), ("fmt", "not_run"), ("test", "not_run")]
+        );
+        assert_eq!(doc["checks"][1]["group"], "quality");
+        assert_eq!(doc["checks"][1]["duration_ms"], 0);
+    }
+
+    #[test]
+    fn test_junit_skips_checks_a_cut_left_without_result() {
+        let (checks, results) = fixture();
+        let doc = cut_off_report(&checks, &results).junit();
+        assert!(
+            doc.contains(
+                "<testsuites name=\"ci-tui\" tests=\"3\" failures=\"1\" errors=\"0\" skipped=\"2\""
+            ),
+            "{doc}"
+        );
+        assert!(
+            doc.contains(
+                "<testsuite name=\"tests\" tests=\"1\" failures=\"0\" errors=\"0\" skipped=\"1\""
+            ),
+            "{doc}"
+        );
+        assert!(
+            doc.contains("<testcase name=\"fmt\" classname=\"quality\" time=\"0.000\">\n      <skipped message=\"not run: stdout failed before it ran\"/>"),
+            "{doc}"
+        );
+    }
+
+    /// Guard: a run that ended has nothing not run, whatever lacks a result
+    #[test]
+    fn test_finished_run_lists_no_not_run_checks() {
+        let (checks, results) = fixture();
+        let report = report(&checks, &results[..1]);
+        let doc: serde_json::Value = serde_json::from_str(&report.json()).unwrap();
+        assert_eq!(doc["summary"]["incomplete"], false);
+        assert_eq!(doc["checks"].as_array().unwrap().len(), 1);
+        assert!(!report.junit().contains("not run"));
     }
 
     /// `warn` (allow_failure) failed, `slow` (allow_failure) timed out, `bad` failed
@@ -673,7 +818,7 @@ mod tests {
         assert_eq!(doc["version"], 1);
         assert_eq!(
             doc["summary"],
-            serde_json::json!({"total": 3, "passed": 0, "failed": 1, "warnings": 2, "cached": 0, "skipped": 0, "on_demand": 0})
+            serde_json::json!({"total": 3, "passed": 0, "failed": 1, "warnings": 2, "cached": 0, "skipped": 0, "on_demand": 0, "not_run": 0, "incomplete": false})
         );
         assert_eq!(doc["checks"][0]["allow_failure"], true);
         assert_eq!(doc["checks"][0]["status"], "failed");

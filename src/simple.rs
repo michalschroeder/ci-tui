@@ -19,21 +19,37 @@
 //! the text output gets `::group::` / `::error` / `::warning` workflow
 //! commands.
 //!
+//! A failed stdout write (see [`crate::color`]) stops the run at that
+//! write: the running pre-command is killed, later groups never start, no
+//! summary is printed. A closed reader is noticed only at the next write,
+//! not when it closes: while a group's checks run nothing is printed, so
+//! the group goes on (a sequential one starts its next check) until its
+//! results print. "Killed" excludes a command run via `docker exec` in an
+//! already running Compose container (non-host pre-commands, checks): only
+//! the local client is killed, the command finishes inside the container.
+//! Checks a failed pre-command blocked count as failed even when printing
+//! that failure is the write that failed. A `--output` report still gets
+//! the results so far, plus the checks left without one as `not_run`
+//! ([`Summary::cut_off`]).
+//!
 //! # Exit Codes
 //!
 //! - `0`: All checks passed (failures of `allow_failure` checks are warnings)
 //! - `1`: One or more checks without `allow_failure` failed, or a failed
 //!   pre-command kept a check from running
+//! - Stdout closed (`| head`): `0` / `1` as above, from the checks that
+//!   finished before the cut; any other stdout write error (full disk) is
+//!   an error (`3`)
 
 use crate::cache::ResultCache;
 use crate::checks::{group_checks, severity_in, CheckToRun, Severity};
-use crate::color::{ceprint, cprint, cprintln};
+use crate::color::{ceprint, closed_pipe_ok, cprint, cprintln, Printed, StdoutError};
 use crate::config::CiConfig;
 use crate::git::ChangedFiles;
 use crate::report::{self, format_pre_command_event, Report, ReportOptions, Summary};
 use crate::runner::{
-    CheckResult, CheckRunner, CheckStatus, CommandExecutor, ExecTarget, RunStop, RunnerEvent,
-    SetupFailure,
+    CheckResult, CheckRunner, CheckStatus, CommandExecutor, ExecTarget, PreCommandOutcome, RunStop,
+    RunnerEvent, SetupFailure,
 };
 use crate::utils::time;
 use anyhow::Result;
@@ -56,7 +72,10 @@ pub async fn run_with_executor(
     executor: Arc<dyn CommandExecutor>,
 ) -> Result<Vec<CheckResult>> {
     let run = SimpleRun::new(config, &project_root, executor, Console::QUIET);
-    Ok(run.run_groups(&checks, &mut ResultCache::disabled()).await)
+    let mut results = Vec::new();
+    run.run_groups(&checks, &mut ResultCache::disabled(), &mut results)
+        .await?;
+    Ok(results)
 }
 
 /// Run checks in simple console mode (no TUI).
@@ -65,7 +84,8 @@ pub async fn run_with_executor(
 /// 1 if any check without `allow_failure` failed (or a failed pre-command
 /// kept one from running), else 0. Checks `cache` finds unchanged since
 /// their last pass print as cached (counted as passed) and do not run;
-/// finished runs are recorded in it.
+/// finished runs are recorded in it. A failed stdout write stops the run
+/// (see the module docs): a closed pipe exits 0 / 1 by the results so far.
 ///
 /// `report` picks the outputs: a `--format json|junit` document (written
 /// before exiting, to stdout instead of the text or to `--output`), and
@@ -74,7 +94,8 @@ pub async fn run_with_executor(
 ///
 /// # Errors
 ///
-/// Returns an error if Docker operations fail or the report cannot be written.
+/// Returns an error if Docker operations fail, the report cannot be written,
+/// or stdout fails other than by a closed pipe ([`StdoutError`]).
 pub async fn run(
     config: CiConfig,
     changed_files: ChangedFiles,
@@ -85,20 +106,19 @@ pub async fn run(
 ) -> Result<i32> {
     let start_time = Instant::now();
     let console = Console::of(&report);
-    if console.text {
-        cprintln!(
-            "\x1b[1mCI Checks\x1b[0m - {} vs {}",
-            crate::report::changed_text(&changed_files),
-            changed_files.base_ref
-        );
-        cprintln!();
-    }
-
     let executor = Arc::new(crate::runner::RealCommandExecutor);
     let run = SimpleRun::new(config, &project_root, executor, console);
-    let all_results = run.run_groups(&checks, &mut cache).await;
+    let mut all_results = Vec::new();
+    let printed = run
+        .print_and_run(&changed_files, &checks, &mut cache, &mut all_results)
+        .await;
 
     let elapsed = start_time.elapsed();
+    let summary = match printed {
+        Ok(()) => Summary::of(&checks, &all_results),
+        // Cut off: the reports list the checks left without a result
+        Err(_) => Summary::of(&checks, &all_results).cut_off(&checks, &all_results),
+    };
     let run = Report {
         base_ref: &changed_files.base_ref,
         changed_files: changed_files.files.len(),
@@ -106,19 +126,30 @@ pub async fn run(
         duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
         checks: &checks,
         results: &all_results,
-        summary: Summary::of(&checks, &all_results),
+        summary,
     };
-    if console.text {
-        print_summary(&run, elapsed, console.annotate);
-    }
-    // Failed checks decide the exit code over a failed report write
-    match report.write(&run) {
-        Err(e) if run.summary.failed == 0 => return Err(e),
-        Err(e) => eprintln!("Error: {e:#}"),
+    // No summary after a failed write
+    let printed = match printed {
+        Ok(()) if console.text => print_summary(&run, elapsed, console.annotate),
+        printed => printed,
+    };
+    exit_code(printed, report.write(&run), run.summary.failed)
+}
+
+/// Exit code of a run with `failed` failed checks (1 if any, else 0), its
+/// stdout `printed` (an error other than a closed pipe is the run's error)
+/// and its report `written` (the run's error only when no check failed and
+/// stdout did not fail: those decide over a failed report write, which is
+/// then only printed)
+fn exit_code(printed: Printed, written: Result<()>, failed: usize) -> Result<i32> {
+    let printed = closed_pipe_ok(printed);
+    match written {
+        Err(e) if failed == 0 && printed.is_ok() => return Err(e),
+        Err(e) => ceprint!("Error: {e:#}\n"),
         Ok(()) => {}
     }
-
-    Ok(match run.summary.failed {
+    printed?;
+    Ok(match failed {
         0 => crate::exit::SUCCESS,
         _ => crate::exit::CHECKS_FAILED,
     })
@@ -151,11 +182,14 @@ impl Console {
     }
 
     /// Print a pre-command event's line ([`format_pre_command_event`])
-    fn pre_command(&self, event: &RunnerEvent) {
+    fn pre_command(&self, event: &RunnerEvent) -> Printed {
         match format_pre_command_event(event) {
             Some(line) if self.text => cprint!("{line}"),
-            Some(line) => ceprint!("{line}"),
-            None => {}
+            Some(line) => {
+                ceprint!("{line}");
+                Ok(())
+            }
+            None => Ok(()),
         }
     }
 }
@@ -184,23 +218,57 @@ impl SimpleRun {
         self.runner.config()
     }
 
-    /// Run `checks` group by group (see [`Self::run_group`]), printing each
-    /// group and recording its results in `cache`; all results in order
-    async fn run_groups(&self, checks: &[CheckToRun], cache: &mut ResultCache) -> Vec<CheckResult> {
-        let mut all_results = Vec::new();
-        let mut stopped = None;
-        for (group_name, group_checks) in group_checks(checks) {
-            let results = self
-                .run_and_print_group(group_name, group_checks, checks, cache, &mut stopped)
-                .await;
-            all_results.extend(results);
+    /// The run's header (with text on stdout), then [`Self::run_groups`]
+    async fn print_and_run(
+        &self,
+        changed_files: &ChangedFiles,
+        checks: &[CheckToRun],
+        cache: &mut ResultCache,
+        results: &mut Vec<CheckResult>,
+    ) -> Printed {
+        if self.console.text {
+            cprintln!(
+                "\x1b[1mCI Checks\x1b[0m - {} vs {}",
+                crate::report::changed_text(changed_files),
+                changed_files.base_ref
+            )?;
+            cprintln!()?;
         }
-        all_results
+        self.run_groups(checks, cache, results).await
     }
 
-    /// Print and run one group (results in order: cached, then run); nothing
-    /// (no header, no blank line) for a group without a cached or runnable
-    /// check, i.e. only on-demand / skipped ones
+    /// Run `checks` group by group (see [`Self::run_group`]), printing each
+    /// group and recording its results in `cache`; all results in order go
+    /// to `results`. A failed stdout write stops the run there: the
+    /// running pre-command is killed and no later group starts; the groups
+    /// finished before (incl. one whose result lines failed to print, or
+    /// whose checks a failed pre-command blocked) keep their results.
+    async fn run_groups(
+        &self,
+        checks: &[CheckToRun],
+        cache: &mut ResultCache,
+        results: &mut Vec<CheckResult>,
+    ) -> Printed {
+        let mut stopped = None;
+        for (group_name, group_checks) in group_checks(checks) {
+            self.run_and_print_group(
+                group_name,
+                group_checks,
+                checks,
+                cache,
+                &mut stopped,
+                results,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Print and run one group, appending its results to `results` (in
+    /// order: cached, then run) once its checks finished or were blocked
+    /// (also when the print of the pre-command that blocked them failed);
+    /// nothing (no header, no blank line) for a group without a cached or
+    /// runnable check, i.e. only on-demand / skipped ones
     async fn run_and_print_group(
         &self,
         group_name: &str,
@@ -208,21 +276,22 @@ impl SimpleRun {
         checks: &[CheckToRun],
         cache: &mut ResultCache,
         stopped: &mut Option<RunStop>,
-    ) -> Vec<CheckResult> {
+        results: &mut Vec<CheckResult>,
+    ) -> Printed {
         // Unchanged since their last pass: listed first as cached, not run
         let (cached, group_checks) = cache.split_fresh(group_checks);
         if cached.is_empty() && group_checks.iter().all(|c| c.is_on_demand()) {
-            return Vec::new();
+            return Ok(());
         }
-        self.print_group_start(group_name);
-        let mut results: Vec<CheckResult> =
-            cached.iter().map(|c| CheckResult::cached(c.id())).collect();
-        let ran = self.run_group(group_name, group_checks, stopped).await;
+        self.print_group_start(group_name)?;
+        let (ran, printed) = self.run_group(group_name, group_checks, stopped).await;
         record(cache, checks, &ran);
+        let start = results.len();
+        results.extend(cached.iter().map(|c| CheckResult::cached(c.id())));
         results.extend(ran);
-        self.print_results(checks, &results);
-        self.print_group_end();
-        results
+        printed?;
+        self.print_results(checks, &results[start..])?;
+        self.print_group_end()
     }
 
     /// Run `group`'s `checks` (on-demand ones skipped): its pre-commands
@@ -232,15 +301,18 @@ impl SimpleRun {
     /// ([`CheckResult::blocked`], with [`RunStop::reason`]). Sets `stopped`
     /// when this group stops the run: aborting pre-command, or a failed
     /// check of a `stop_on_failure` group after all its checks finished.
+    /// The results, and the outcome of the group's printing: on a failed
+    /// print no check runs, and the results are only the blocked ones (a
+    /// setup cut off before it ended has none).
     async fn run_group(
         &self,
         group: &str,
         checks: Vec<&CheckToRun>,
         stopped: &mut Option<RunStop>,
-    ) -> Vec<CheckResult> {
+    ) -> (Vec<CheckResult>, Printed) {
         let checks: Vec<&CheckToRun> = checks.into_iter().filter(|c| !c.is_on_demand()).collect();
         if checks.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Ok(()));
         }
         let blocked = |reason: &str| -> Vec<CheckResult> {
             let results = checks.iter().map(|c| CheckResult::blocked(c.id(), reason));
@@ -248,18 +320,24 @@ impl SimpleRun {
         };
         if let Some(stop) = stopped {
             let reason = stop.reason();
-            self.print_setup_skipped(group, &reason);
-            return blocked(&reason);
+            return (blocked(&reason), self.print_setup_skipped(group, &reason));
         }
-        if let Err(failure) = setup(&self.runner, self.console, group).await {
-            let reason = failure.group_reason();
-            *stopped = failure.aborts.then_some(RunStop::Aborted(failure));
-            return blocked(&reason);
+        let (outcome, printed) = setup(&self.runner, self.console, group).await;
+        match outcome {
+            Some(Err(failure)) => {
+                let reason = failure.group_reason();
+                *stopped = failure.aborts.then_some(RunStop::Aborted(failure));
+                return (blocked(&reason), printed);
+            }
+            // Setup done and printed: the checks run
+            Some(Ok(())) if printed.is_ok() => {}
+            // Cut off during the setup or while printing its last lines
+            _ => return (Vec::new(), printed),
         }
         let results = self.run_checks(group, &checks).await;
         let mut stops = checks.iter().zip(&results);
         *stopped = stops.find_map(|(c, r)| RunStop::after(self.config(), c, r));
-        results
+        (results, Ok(()))
     }
 
     /// Run `checks` of `group`, in parallel when it says so; results in
@@ -286,67 +364,113 @@ impl SimpleRun {
     }
 
     /// Print `group`'s pre-commands skipped for `reason`
-    fn print_setup_skipped(&self, group: &str, reason: &str) {
+    fn print_setup_skipped(&self, group: &str, reason: &str) -> Printed {
         for pre_command in self.config().pre_commands(group) {
             self.console.pre_command(&RunnerEvent::PreCommandSkipped {
                 group: group.to_string(),
                 name: pre_command.name.clone(),
                 reason: reason.to_string(),
-            });
+            })?;
         }
+        Ok(())
     }
 
     /// Group header (and `::group::` with annotations)
-    fn print_group_start(&self, group_name: &str) {
+    fn print_group_start(&self, group_name: &str) -> Printed {
         let group = self.config().get_group(group_name);
         let display_name = group
             .map(|g| g.display_name(group_name))
             .unwrap_or(group_name)
             .to_uppercase();
         if self.console.annotate {
-            println!("{}", report::github_group(&display_name));
+            cprintln!("{}", report::github_group(&display_name))?;
         }
         if self.console.text {
-            cprintln!("\x1b[1;36m── {} ──\x1b[0m", display_name);
+            cprintln!("\x1b[1;36m── {} ──\x1b[0m", display_name)?;
         }
+        Ok(())
     }
 
     /// Result lines of `results` (checks looked up in `checks`)
-    fn print_results(&self, checks: &[CheckToRun], results: &[CheckResult]) {
-        if self.console.text {
-            results
-                .iter()
-                .for_each(|r| print_result(r, severity_in(checks, r)));
+    fn print_results(&self, checks: &[CheckToRun], results: &[CheckResult]) -> Printed {
+        if !self.console.text {
+            return Ok(());
         }
+        results
+            .iter()
+            .try_for_each(|r| print_result(r, severity_in(checks, r)))
     }
 
     /// Blank line after a group (and `::endgroup::` with annotations)
-    fn print_group_end(&self) {
+    fn print_group_end(&self) -> Printed {
         if self.console.text {
-            cprintln!();
+            cprintln!()?;
         }
         if self.console.annotate {
-            println!("{}", report::GITHUB_ENDGROUP);
+            cprintln!("{}", report::GITHUB_ENDGROUP)?;
         }
+        Ok(())
     }
 }
 
 /// Run `group`'s pre-commands via `runner`, printing their events to
-/// `console` as they arrive; the failure when one stops the group
+/// `console` as they arrive: the setup's outcome (the failure when one
+/// stops the group; `None` when it was cut off) and the printing's. A
+/// failed print ends the setup at once: the pre-command running then (the
+/// print lags one behind) is dropped, which kills it. Unless a failed
+/// pre-command already ended it (the runner starts nothing after one, it
+/// only reports the rest skipped): then its failure is still awaited, the
+/// remaining events taken unprinted, so the group's checks count as
+/// blocked.
 async fn setup(
     runner: &CheckRunner,
     console: Console,
     group: &str,
-) -> std::result::Result<(), SetupFailure> {
+) -> (Option<Result<(), SetupFailure>>, Printed) {
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
     // `tx` dropped when setup ends, ending the printing
     let setup = async move { runner.run_group_setup(group, &tx).await };
+    tokio::pin!(setup);
+    let (mut outcome, mut failed) = (None, false);
+    let run = async {
+        outcome = Some(setup.as_mut().await);
+        Ok::<(), StdoutError>(())
+    };
     let print = async {
         while let Some(event) = rx.recv().await {
-            console.pre_command(&event);
+            failed |= ends_setup(&event);
+            console.pre_command(&event)?;
         }
+        Ok::<(), StdoutError>(())
     };
-    tokio::join!(setup, print).0
+    let printed = tokio::try_join!(run, print).map(|((), ())| ());
+    if printed.is_err() && outcome.is_none() && failed {
+        outcome = Some(finish_ended_setup(setup, &mut rx).await);
+    }
+    (outcome, printed)
+}
+
+/// A pre-command failed so that it stops its group (`on_failure: abort` /
+/// `skip_group`)
+fn ends_setup(event: &RunnerEvent) -> bool {
+    matches!(
+        event,
+        RunnerEvent::PreCommandFinished {
+            outcome: PreCommandOutcome::Failed { .. },
+            ..
+        }
+    )
+}
+
+/// The rest of a `setup` a failed pre-command ended: its outcome, its
+/// remaining events (pre-commands reported skipped) taken unprinted from
+/// `rx`
+async fn finish_ended_setup<F: std::future::Future>(
+    setup: std::pin::Pin<&mut F>,
+    rx: &mut tokio::sync::mpsc::Receiver<RunnerEvent>,
+) -> F::Output {
+    let drain = async { while rx.recv().await.is_some() {} };
+    tokio::join!(setup, drain).0
 }
 
 /// Record `results` (of `checks`) in `cache` (blocked ones change
@@ -355,14 +479,14 @@ fn record(cache: &mut ResultCache, checks: &[CheckToRun], results: &[CheckResult
     for result in results {
         cache
             .record_for(checks, result)
-            .unwrap_or_else(|e| eprintln!("Warning: result cache not saved: {e}"));
+            .unwrap_or_else(|e| ceprint!("Warning: result cache not saved: {e}\n"));
     }
 }
 
 /// Print [`format_summary`] (plain with color off, see [`crate::color`])
-fn print_summary(run: &Report, elapsed: std::time::Duration, annotate: bool) {
+fn print_summary(run: &Report, elapsed: std::time::Duration, annotate: bool) -> Printed {
     let elapsed = time::format_from_duration(elapsed);
-    cprint!("{}", format_summary(run, &elapsed, annotate));
+    cprint!("{}", format_summary(run, &elapsed, annotate))
 }
 
 /// Text summary after all groups: pass count, or failure / warning counts
@@ -434,8 +558,12 @@ fn push_failures(buf: &mut String, run: &Report, severity: Severity, annotate: b
 /// with color off, see [`crate::color`]).
 ///
 /// See [`format_result`] for the per-status layout.
-pub fn print_result(result: &CheckResult, severity: Severity) {
-    cprintln!("{}", format_result(result, severity));
+///
+/// # Errors
+///
+/// Returns the [`StdoutError`] when stdout cannot be written.
+pub fn print_result(result: &CheckResult, severity: Severity) -> Printed {
+    cprintln!("{}", format_result(result, severity))
 }
 
 /// One colored status line for a check result:
@@ -927,6 +1055,37 @@ mod tests {
     fn test_summary_counts_by_decision() {
         let s = Summary::of(&mixed_checks(), &[finished("ran", CheckStatus::Passed)]);
         assert_eq!((s.total, s.skipped, s.on_demand), (1, 2, 1));
+    }
+
+    fn stdout_failed(kind: std::io::ErrorKind) -> Printed {
+        Err(StdoutError(std::io::Error::from(kind)))
+    }
+
+    /// Closed pipe: the run's code from the checks that finished before
+    #[rstest::rstest]
+    #[case::none_failed(0, crate::exit::SUCCESS)]
+    #[case::one_failed(1, crate::exit::CHECKS_FAILED)]
+    fn test_closed_stdout_exits_by_failed_checks(#[case] failed: usize, #[case] code: i32) {
+        let printed = stdout_failed(std::io::ErrorKind::BrokenPipe);
+        assert_eq!(exit_code(printed, Ok(()), failed).unwrap(), code);
+    }
+
+    #[test]
+    fn test_other_stdout_error_fails_the_run_over_failed_checks() {
+        let printed = stdout_failed(std::io::ErrorKind::StorageFull);
+        let err = exit_code(printed, Ok(()), 1).unwrap_err();
+        assert!(err.is::<StdoutError>(), "{err:#}");
+        assert_eq!(crate::exit::code_for(&err), crate::exit::ENV_ERROR);
+    }
+
+    /// Guard: a failed report write keeps its rules after a closed pipe
+    #[test]
+    fn test_closed_stdout_keeps_report_write_rules() {
+        let printed = || stdout_failed(std::io::ErrorKind::BrokenPipe);
+        let written = || Err(anyhow::anyhow!("disk"));
+        assert!(exit_code(printed(), written(), 0).is_err());
+        let code = exit_code(printed(), written(), 1).unwrap();
+        assert_eq!(code, crate::exit::CHECKS_FAILED);
     }
 
     #[tokio::test]
