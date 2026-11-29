@@ -35,7 +35,7 @@ max_parallel: 2
 notify: true
 ```
 
-Any other key, a wrong type or invalid YAML fails startup (exit 2) naming the file; mode rules still apply to the merged config (`docker.service` with `docker.image` is rejected). `docker` keys are ignored when the config has no `docker:` section (e.g. `runner: local`). CLI flags beat both files (`--jobs` replaces `max_parallel`, `--notify` enables `notify`). Overrides count toward the result cache like the config itself (`notify` excepted); a file with nothing else that applies (only `notify`, or `docker` keys without a `docker:` section) leaves the config exactly as `ci-tui.yaml` has it.
+Any other key, a wrong type or invalid YAML fails startup (exit 2) naming the file; mode rules still apply to the merged config (`docker.service` with `docker.image` is rejected). `docker` keys are ignored when the config has no `docker:` section (e.g. `runner: local`). CLI flags beat both files (`--jobs` replaces `max_parallel`, `--notify` enables `notify`). Overrides count toward the result cache like the config itself (`notify` excepted); a file with nothing else that applies (only `notify`, or `docker` keys without a `docker:` section) leaves the config exactly as `ci-tui.yaml` has it. Either way, values keep their spelling as written in each file (`1.10` stays `1.10`): the overrides are applied onto the config, only the mode rules are checked on the merged YAML. `docker` keys apply only with `runner: docker` and `local.env` only with `runner: local`, as the sections they adjust.
 
 ## Top-Level Structure
 
@@ -164,7 +164,7 @@ docker:
 
 ## Environment Variable Keys
 
-Every `env` map (`docker.env`, `local.env`, check and pre-command `env`, and those in `ci-tui.local.yaml`) accepts any non-empty key without `=` or a NUL character, with any string value without a NUL character, whatever the `runner`. Anything else fails the load (exit 2), naming the file, where the map is (e.g. ``checks.<group>.checks.<id>: `env` ``, with the line) and the key. Keys need not be shell identifiers: `A.B`, `A-B`, `1A`, `-A` or `A B` are passed to the command as written. Each `KEY=value` is single-quoted as a whole (`env -- 'K=V' <shell> -c ...` locally, `docker ... -e 'K=V' ...`), so no key or value can inject shell syntax.
+Every `env` map (`docker.env`, `local.env`, check and pre-command `env`, and those in `ci-tui.local.yaml`) accepts any non-empty key without `=` or a NUL character, with any string value without a NUL character, whatever the `runner`; a key given twice is rejected too, also as `1` and `"1"` (the same env key). Anything else fails the load (exit 2), naming the file, where the map is (e.g. ``checks.<group>.checks.<id>: `env` ``, with the line) and the key. Keys need not be shell identifiers: `A.B`, `A-B`, `1A`, `-A` or `A B` are passed to the command as written. Each `KEY=value` is single-quoted as a whole (`env -- 'K=V' <shell> -c ...` locally, `docker ... -e 'K=V' ...`), so no key or value can inject shell syntax. Pre-commands with `host: true` get no env at all (until #314).
 
 Whether a non-identifier key reaches the tool depends on the shell that runs the command (`local.shell` / `docker.shell`): bash and Alpine's busybox `ash` keep such variables, but dash (`/bin/sh` on Debian / Ubuntu) and some busybox builds drop them before running the command. With such a shell, those keys never reach the tool: use bash or a key that is an identifier.
 
@@ -696,6 +696,7 @@ checks:
 **`env`** (optional)
 - Additional environment variables
 - Merged over `docker.env` / `local.env` (the pre-command's value wins per key)
+- Not applied with `host: true`: such a pre-command gets neither its own `env` nor the global one (until #314)
 - Keys: see [Environment Variable Keys](#environment-variable-keys)
 
 **`timeout`** (optional)

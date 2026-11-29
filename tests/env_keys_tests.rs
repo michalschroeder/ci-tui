@@ -126,6 +126,24 @@ mod local_mode {
     }
 
     #[test]
+    fn local_file_keeps_plain_scalars_as_written() {
+        // Edge case: plain-scalar `1.10` key and value; a local file that
+        // sets only `max_parallel` must not turn them into `1.1`
+        let config = format!(
+            "{}        env: {{V: 1.10}}\nlocal:\n  env: {{1.10: original}}\n",
+            local_yaml("env -0 > check.env")
+        );
+        let tmp = project(&config, false);
+        write(tmp.path(), "ci-tui.local.yaml", "max_parallel: 1\n");
+
+        let out = simple_run(tmp.path(), &[]);
+
+        assert_code(&out, exit::SUCCESS);
+        let expected = [("1.10", "original"), ("V", "1.10")].map(|(k, v)| (k.into(), v.into()));
+        assert_env_has(&env_dump(&tmp.path().join("check.env")), &expected);
+    }
+
+    #[test]
     fn dash_key_alone_is_not_an_env_option() {
         // Edge case: the only assignment, so nothing before it ends `env`'s
         // options but `--`
@@ -230,13 +248,18 @@ mod docker_commands {
     }
 }
 
+/// Keys as YAML double-quoted scalars: the same text as their Debug form
 #[rstest::rstest]
-#[case::validate(&["validate"], "\"\"")]
-#[case::simple(&["--simple", "--files", "a.rs"], "\"A=B\"")]
-#[case::list(&["--list", "--files", "a.rs"], "\"A\\0B\"")]
-fn invalid_key_exits_2_naming_key_location_and_file(#[case] args: &[&str], #[case] key: &str) {
-    // `key` as a YAML double-quoted scalar: the same text as its Debug form
-    let config = format!("{}        env: {{{key}: x}}\n", local_yaml("'true'"));
+#[case::validate(&["validate"], "\"\": x", "\"\"")]
+#[case::simple(&["--simple", "--files", "a.rs"], "\"A=B\": x", "\"A=B\"")]
+#[case::list(&["--list", "--files", "a.rs"], "\"A\\0B\": x", "\"A\\0B\"")]
+#[case::validate_key_twice_as_string(&["validate"], "1: x, \"1\": y", "\"1\"")]
+fn invalid_key_exits_2_naming_key_location_and_file(
+    #[case] args: &[&str],
+    #[case] entries: &str,
+    #[case] key: &str,
+) {
+    let config = format!("{}        env: {{{entries}}}\n", local_yaml("'true'"));
     let (_tmp, out) = run_config(&config, args);
 
     assert_code(&out, exit::CONFIG_ERROR);
