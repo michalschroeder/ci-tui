@@ -32,7 +32,7 @@ fn make_failed_result(check_id: &str, output: &str, error_output: &str) -> Check
 }
 
 // Tests verify that print_result handles all CheckStatus variants without panic.
-// Since print_result uses println!, we verify it completes successfully rather
+// Since print_result writes to stdout, we verify it completes successfully rather
 // than capturing output (which would require stdout redirection).
 
 #[rstest]
@@ -52,7 +52,7 @@ fn print_result_handles_all_status_variants(
 ) {
     let result = make_result(check_id, status, duration_ms);
     // Should complete without panic
-    print_result(&result, Severity::of(&result, false));
+    print_result(&result, Severity::of(&result, false)).unwrap();
 }
 
 // --- format_failed_check tests ---

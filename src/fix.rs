@@ -12,21 +12,35 @@
 //! run selected (not on-demand / skipped), through [`CheckRunner`] like a
 //! normal run (group order, pre-commands, parallel limits).
 //!
+//! A failed stdout write (see [`crate::color`]) stops the run at that
+//! write, i.e. at the next line after a reader went away: the running fix
+//! command or verification is killed (except a command run via `docker
+//! exec` in an already running Compose container: only the local client is
+//! killed, the command finishes inside the container), nothing later
+//! starts (the runner starts a verification group only once the previous
+//! one's events were printed), no summary is printed. Every fix and
+//! verification that finished counts, also one whose line was never
+//! printed (still queued when the write failed), and so do the
+//! verifications a failed pre-command blocked.
+//!
 //! # Exit Codes
 //!
 //! - `0`: All fix commands (and verifications) passed; a failing
 //!   verification of an `allow_failure` check is not a failure
 //! - `1`: One or more fix commands, verifications or verification group
 //!   pre-commands failed
+//! - Stdout closed (`| head`): `0` / `1` as above, from the fixes and
+//!   verifications that finished before the cut; any other stdout write
+//!   error (full disk) is an error (`3`)
 
 use crate::checks::{keeps, severity_in, CheckToRun, Decision, FilePatternEval, Severity};
-use crate::color::{cprint, cprintln};
+use crate::color::{closed_pipe_ok, cprint, cprintln, Printed};
 use crate::config::CiConfig;
 use crate::git::ChangedFiles;
 use crate::report;
 use crate::runner::{
     CachingExecutor, CheckResult, CheckRunner, CheckStatus, CommandExecutor, ExecTarget,
-    RunnerEvent,
+    PreCommandOutcome, RunnerEvent,
 };
 use crate::utils::time;
 use anyhow::Result;
@@ -34,7 +48,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Summary of a fix run — consumed by `run` (prints + exits) or by tests.
+/// Summary of a fix run — consumed by `run` (prints, exit code) or by tests.
 #[derive(Debug, Clone, Default)]
 pub struct FixSummary {
     /// Checks with a `fix_command` in the config (after `--only` /
@@ -69,6 +83,10 @@ impl FixSummary {
 ///
 /// `verify`: the checks the run selected ([`crate::checks::select_checks`]),
 /// to verify passing fixes against; `None` skips verification.
+///
+/// # Errors
+///
+/// Returns the [`crate::color::StdoutError`] when stdout cannot be written.
 pub async fn run_with_executor(
     config: CiConfig,
     changed_files: ChangedFiles,
@@ -76,69 +94,123 @@ pub async fn run_with_executor(
     verify: Option<Vec<CheckToRun>>,
     executor: Arc<dyn CommandExecutor>,
 ) -> Result<FixSummary> {
-    let start_time = Instant::now();
-    // One fix run (verification included): each service resolved once
-    let executor = CachingExecutor::wrap(executor);
-    let ctx = FixCtx {
-        config: &config,
-        changed_files: &changed_files,
-        project_root: &project_root,
-        executor: executor.as_ref(),
-    };
-    let mut summary = FixSummary {
-        fix_checks: count_fix_checks(&config),
-        verify: verify.is_some(),
-        ..FixSummary::default()
-    };
-
-    let mut fixed = Vec::new();
-    for (group_name, group_config) in config.groups() {
-        run_group_fixes(&ctx, group_name, group_config, &mut summary, &mut fixed).await;
-    }
-    if let Some(selected) = verify {
-        let runner = CheckRunner::with_executor(config, &project_root, executor);
-        verify_fixes(&runner, &selected, &fixed, &mut summary).await;
-    }
-
-    summary.elapsed = start_time.elapsed();
+    let mut summary = FixSummary::default();
+    run_fixes(
+        config,
+        &changed_files,
+        &project_root,
+        verify,
+        executor,
+        &mut summary,
+    )
+    .await?;
     Ok(summary)
 }
 
 /// Run fix commands for all checks with fix_command defined, verifying
 /// passing ones against `verify` (see [`run_with_executor`]).
 /// `filtered_out`: `--only` / `--group` left out every fix command of the
-/// loaded config (worded in the no-fix message).
+/// loaded config (worded in the no-fix message). Exit code 1 when a fix or
+/// verification failed, else 0; a closed stdout stops the run with the code
+/// of what finished before (see the module docs).
+///
+/// # Errors
+///
+/// Returns the [`crate::color::StdoutError`] when stdout fails other than
+/// by a closed pipe.
 pub async fn run(
     config: CiConfig,
     changed_files: ChangedFiles,
     project_root: PathBuf,
     verify: Option<Vec<CheckToRun>>,
     filtered_out: bool,
-) -> Result<()> {
+) -> Result<i32> {
+    let mut summary = FixSummary::default();
+    let run = print_and_fix(
+        config,
+        &changed_files,
+        &project_root,
+        verify,
+        filtered_out,
+        &mut summary,
+    );
+    closed_pipe_ok(run.await)?;
+    Ok(match summary.has_failures {
+        true => crate::exit::CHECKS_FAILED,
+        false => crate::exit::SUCCESS,
+    })
+}
+
+/// Header, [`run_fixes`] with real commands, then the summary (the no-fix
+/// message when no fix ran, see [`run`] for `filtered_out`)
+async fn print_and_fix(
+    config: CiConfig,
+    changed_files: &ChangedFiles,
+    project_root: &Path,
+    verify: Option<Vec<CheckToRun>>,
+    filtered_out: bool,
+    summary: &mut FixSummary,
+) -> Printed {
     cprintln!(
         "\x1b[1mFix Mode\x1b[0m - {} vs {}",
-        crate::report::changed_text(&changed_files),
+        crate::report::changed_text(changed_files),
         changed_files.base_ref
-    );
-    cprintln!();
+    )?;
+    cprintln!()?;
 
     let executor = Arc::new(crate::runner::RealCommandExecutor);
-    let summary = run_with_executor(config, changed_files, project_root, verify, executor).await?;
+    run_fixes(
+        config,
+        changed_files,
+        project_root,
+        verify,
+        executor,
+        summary,
+    )
+    .await?;
 
     if summary.fix_count == 0 {
-        cprintln!(
-            "\x1b[33m{}\x1b[0m",
-            no_fix_message(summary.fix_checks, filtered_out)
-        );
-        return Ok(());
+        let message = no_fix_message(summary.fix_checks, filtered_out);
+        return cprintln!("\x1b[33m{message}\x1b[0m");
+    }
+    cprintln!("\x1b[1m── Summary ──\x1b[0m")?;
+    cprintln!("{}", format_summary(summary))
+}
+
+/// Fix commands, then the verification of passing ones against `verify`,
+/// counting into `summary`. A failed stdout write stops the run there:
+/// the running command is killed (its future dropped), nothing later
+/// starts.
+async fn run_fixes(
+    config: CiConfig,
+    changed_files: &ChangedFiles,
+    project_root: &Path,
+    verify: Option<Vec<CheckToRun>>,
+    executor: Arc<dyn CommandExecutor>,
+    summary: &mut FixSummary,
+) -> Printed {
+    let start_time = Instant::now();
+    // One fix run (verification included): each service resolved once
+    let executor = CachingExecutor::wrap(executor);
+    let ctx = FixCtx {
+        config: &config,
+        changed_files,
+        project_root,
+        executor: executor.as_ref(),
+    };
+    summary.fix_checks = count_fix_checks(&config);
+    summary.verify = verify.is_some();
+
+    let mut fixed = Vec::new();
+    for (group_name, group_config) in config.groups() {
+        run_group_fixes(&ctx, group_name, group_config, summary, &mut fixed).await?;
+    }
+    if let Some(selected) = verify {
+        let runner = CheckRunner::with_executor(config, project_root, executor);
+        verify_fixes(&runner, &selected, &fixed, summary).await?;
     }
 
-    cprintln!("\x1b[1m── Summary ──\x1b[0m");
-    cprintln!("{}", format_summary(&summary));
-    if summary.has_failures {
-        std::process::exit(crate::exit::CHECKS_FAILED);
-    }
-
+    summary.elapsed = start_time.elapsed();
     Ok(())
 }
 
@@ -246,7 +318,7 @@ async fn run_group_fixes(
     group_config: &crate::config::GroupConfig,
     summary: &mut FixSummary,
     fixed: &mut Vec<String>,
-) {
+) -> Printed {
     let target: &ExecTarget = &ctx.config.runner;
     let mut group_has_fixes = false;
 
@@ -257,14 +329,14 @@ async fn run_group_fixes(
 
         if !group_has_fixes {
             let display_name = group_config.display_name(group_name);
-            cprintln!("\x1b[1;36m── {} ──\x1b[0m", display_name.to_uppercase());
+            cprintln!("\x1b[1;36m── {} ──\x1b[0m", display_name.to_uppercase())?;
             group_has_fixes = true;
         }
 
         cprintln!(
             "  \x1b[33m●\x1b[0m {} \x1b[90m(running fix...)\x1b[0m",
             check_id
-        );
+        )?;
 
         let result = run_fix_command_with_executor(
             &resolved_command,
@@ -276,19 +348,21 @@ async fn run_group_fixes(
         )
         .await;
 
+        let success = result.is_ok();
         summary.fix_count += 1;
-        let success = print_fix_result(check_id, &result);
         summary.pass_count += usize::from(success);
         summary.fail_count += usize::from(!success);
         summary.has_failures |= !success;
         if success {
             fixed.push(check_id.clone());
         }
+        cprintln!("{}", format_fix_result(check_id, &result))?;
     }
 
     if group_has_fixes {
-        cprintln!();
+        cprintln!()?;
     }
+    Ok(())
 }
 
 /// Re-run the checks of the `fixed` ids the run `selected` (not on-demand)
@@ -296,51 +370,119 @@ async fn run_group_fixes(
 /// not verified. Checks a failed pre-command kept from running fail (the
 /// runner reports them). The not-run fallback after the run is only a
 /// safety net for a check the runner reported nothing for (panicked task).
+/// A failed print drops the verification run, which kills its checks.
 async fn verify_fixes(
     runner: &CheckRunner,
     selected: &[CheckToRun],
     fixed: &[String],
     summary: &mut FixSummary,
-) {
+) -> Printed {
     if fixed.is_empty() {
-        return;
+        return Ok(());
     }
-    cprintln!("\x1b[1;36m── VERIFY ──\x1b[0m");
+    cprintln!("\x1b[1;36m── VERIFY ──\x1b[0m")?;
     let mut checks = Vec::new();
     for id in fixed {
         let check = selected.iter().find(|c| c.id() == id);
         match check.map(|c| (c, c.decision())) {
             Some((check, Decision::Run)) => checks.push(check.clone()),
-            Some((_, Decision::OnDemand)) => unverified(id, "on-demand", summary),
-            _ => unverified(id, "not selected", summary),
+            Some((_, Decision::OnDemand)) => unverified(id, "on-demand", summary)?,
+            _ => unverified(id, "not selected", summary)?,
         }
     }
 
-    let mut not_run: Vec<String> = checks.iter().map(|c| c.id().to_string()).collect();
+    let mut tally = VerifyTally {
+        checks: selected,
+        not_run: checks.iter().map(|c| c.id().to_string()).collect(),
+        failed_setups: Vec::new(),
+    };
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     // `tx` dropped when the run ends, ending `report`
     let run = async move {
         let _ = runner.run_checks(checks, tx).await;
+        Ok(())
     };
     let report = async {
         while let Some(event) = rx.recv().await {
-            on_verify_event(event, selected, &mut not_run, summary);
+            tally.count(&event, summary);
+            print_verify_event(&event, selected)?;
         }
+        Ok(())
     };
-    tokio::join!(run, report);
-
-    for id in not_run {
-        let result = CheckResult::blocked(&id, "Not run: the runner reported no result");
-        verified_result(&result, selected, summary);
+    if let Err(e) = tokio::try_join!(run, report) {
+        // The run is dropped (its checks killed): count what it sent before
+        while let Ok(event) = rx.try_recv() {
+            tally.count(&event, summary);
+        }
+        tally.count_blocked(summary);
+        return Err(e);
     }
-    cprintln!();
+
+    for id in tally.not_run {
+        let result = CheckResult::blocked(&id, NO_RESULT);
+        count_verified(&result, selected, summary);
+        cprint!("{}", format_verify_result(&result, Severity::Error))?;
+    }
+    cprintln!()
 }
 
-/// Count a verification `result` into `summary` and print it; a
-/// [`Severity::Warning`] (check looked up in `checks`) does not fail the run
-fn verified_result(result: &CheckResult, checks: &[CheckToRun], summary: &mut FixSummary) {
-    let severity = severity_in(checks, result);
-    let count = match severity {
+/// Why a verified check has no result (the runner reported none)
+const NO_RESULT: &str = "Not run: the runner reported no result";
+
+/// What a verification run reported so far, counted whether or not it gets
+/// printed
+struct VerifyTally<'a> {
+    /// The selected checks (severity lookup)
+    checks: &'a [CheckToRun],
+    /// Verified checks without a result yet
+    not_run: Vec<String>,
+    /// Groups a failed pre-command stopped (`on_failure: abort` /
+    /// `skip_group`)
+    failed_setups: Vec<String>,
+}
+
+impl VerifyTally<'_> {
+    /// Count `event` into `summary`: a finished check (dropped from
+    /// `not_run`), or a group's failed setup. A failed pre-command does not
+    /// fail the run itself: the checks it kept from running do
+    fn count(&mut self, event: &RunnerEvent, summary: &mut FixSummary) {
+        match event {
+            RunnerEvent::CheckFinished { result } => self.finished(result, summary),
+            RunnerEvent::PreCommandFinished {
+                group,
+                outcome: PreCommandOutcome::Failed { .. },
+                ..
+            } => self.failed_setups.push(group.clone()),
+            _ => (),
+        }
+    }
+
+    fn finished(&mut self, result: &CheckResult, summary: &mut FixSummary) {
+        self.not_run.retain(|id| *id != result.check_id);
+        count_verified(result, self.checks, summary);
+    }
+
+    /// After the run was dropped: count the checks without a result of a
+    /// group whose setup failed as not run (failures), as the runner would
+    /// have reported them
+    fn count_blocked(&self, summary: &mut FixSummary) {
+        let blocked = self.not_run.iter().filter(|id| self.setup_failed(id));
+        for id in blocked {
+            count_verified(&CheckResult::blocked(id, NO_RESULT), self.checks, summary);
+        }
+    }
+
+    /// Check `id`'s group had a failed setup
+    fn setup_failed(&self, id: &str) -> bool {
+        let check = self.checks.iter().find(|c| c.id() == id);
+        check.is_some_and(|c| self.failed_setups.iter().any(|g| g == c.group()))
+    }
+}
+
+/// Count a verification `result` into `summary`; a [`Severity::Warning`]
+/// (check looked up in `checks`) does not fail the run
+fn count_verified(result: &CheckResult, checks: &[CheckToRun], summary: &mut FixSummary) {
+    let count = match severity_in(checks, result) {
         _ if result.status == CheckStatus::Passed => &mut summary.verify_pass_count,
         Severity::Warning => &mut summary.verify_warning_count,
         _ => {
@@ -349,39 +491,30 @@ fn verified_result(result: &CheckResult, checks: &[CheckToRun], summary: &mut Fi
         }
     };
     *count += 1;
-    cprint!("{}", format_verify_result(result, severity));
 }
 
 /// Count and print a passing fix not verified, with the `reason`
-fn unverified(check_id: &str, reason: &str, summary: &mut FixSummary) {
-    cprintln!("{}", format_unverified(check_id, reason));
+fn unverified(check_id: &str, reason: &str, summary: &mut FixSummary) -> Printed {
     summary.unverified_count += 1;
+    cprintln!("{}", format_unverified(check_id, reason))
 }
 
-/// Print a verification run event (check started / finished, failed or
-/// ignored pre-command with its output, skipped pre-command with the
-/// reason; others are ignored), counting a finished check (of `checks`)
-/// into `summary` and dropping it from `not_run`. A failed pre-command does
-/// not fail the run itself: the checks it kept from running do
-fn on_verify_event(
-    event: RunnerEvent,
-    checks: &[CheckToRun],
-    not_run: &mut Vec<String>,
-    summary: &mut FixSummary,
-) {
+/// Print a verification run event: check started / finished (a finished
+/// one of `checks` with its output), failed or ignored pre-command with its
+/// output, skipped pre-command with the reason; others print nothing
+fn print_verify_event(event: &RunnerEvent, checks: &[CheckToRun]) -> Printed {
     match event {
         RunnerEvent::CheckStarted { check_id } => {
-            cprintln!("  \x1b[33m●\x1b[0m {check_id} \x1b[90m(verifying...)\x1b[0m");
+            cprintln!("  \x1b[33m●\x1b[0m {check_id} \x1b[90m(verifying...)\x1b[0m")
         }
         RunnerEvent::CheckFinished { result } => {
-            not_run.retain(|id| *id != result.check_id);
-            verified_result(&result, checks, summary);
+            let severity = severity_in(checks, result);
+            cprint!("{}", format_verify_result(result, severity))
         }
-        event => {
-            if let Some(line) = report::format_pre_command_event(&event) {
-                cprint!("{line}");
-            }
-        }
+        event => match report::format_pre_command_event(event) {
+            Some(line) => cprint!("{line}"),
+            None => Ok(()),
+        },
     }
 }
 
@@ -431,12 +564,6 @@ fn resolve_matching_files<'a>(
         Some(key) => FilePatternEval::evaluate(config, changed_files, key, filter).kept,
         None => all().filter(|f| keeps(filter, f)).collect(),
     }
-}
-
-/// Print the result of a fix command execution, returns true if successful
-fn print_fix_result(check_id: &str, result: &Result<u64>) -> bool {
-    cprintln!("{}", format_fix_result(check_id, result));
-    result.is_ok()
 }
 
 /// Colored status line(s) for a fix result: green check and duration, or
@@ -927,22 +1054,6 @@ mod tests {
                 run_fix_command_with_executor("fmt", "fmt", Path::new("."), &target, None, &mock)
                     .await;
             assert!(res.is_ok());
-        }
-    }
-
-    mod print_fix_result_tests {
-        use super::*;
-
-        #[test]
-        fn returns_true_on_ok() {
-            let ok: anyhow::Result<u64> = Ok(1234);
-            assert!(print_fix_result("fmt", &ok));
-        }
-
-        #[test]
-        fn returns_false_on_err() {
-            let err: anyhow::Result<u64> = Err(anyhow::anyhow!("boom"));
-            assert!(!print_fix_result("fmt", &err));
         }
     }
 }
