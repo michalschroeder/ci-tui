@@ -44,6 +44,9 @@ use std::time::Instant;
 /// Summary of a fix run — consumed by `run` (prints, exit code) or by tests.
 #[derive(Debug, Clone, Default)]
 pub struct FixSummary {
+    /// Checks with a `fix_command` in the config (after `--only` /
+    /// `--group`), whether their fix ran or not
+    pub fix_checks: usize,
     pub fix_count: usize,
     pub pass_count: usize,
     pub fail_count: usize,
@@ -98,9 +101,11 @@ pub async fn run_with_executor(
 }
 
 /// Run fix commands for all checks with fix_command defined, verifying
-/// passing ones against `verify` (see [`run_with_executor`]). Exit code 1
-/// when a fix or verification failed, else 0; a closed stdout stops the run
-/// with the code of what finished before (see the module docs).
+/// passing ones against `verify` (see [`run_with_executor`]).
+/// `filtered_out`: `--only` / `--group` left out every fix command of the
+/// loaded config (worded in the no-fix message). Exit code 1 when a fix or
+/// verification failed, else 0; a closed stdout stops the run with the code
+/// of what finished before (see the module docs).
 ///
 /// # Errors
 ///
@@ -111,9 +116,17 @@ pub async fn run(
     changed_files: ChangedFiles,
     project_root: PathBuf,
     verify: Option<Vec<CheckToRun>>,
+    filtered_out: bool,
 ) -> Result<i32> {
     let mut summary = FixSummary::default();
-    let run = print_and_fix(config, &changed_files, &project_root, verify, &mut summary);
+    let run = print_and_fix(
+        config,
+        &changed_files,
+        &project_root,
+        verify,
+        filtered_out,
+        &mut summary,
+    );
     closed_pipe_ok(run.await)?;
     Ok(match summary.has_failures {
         true => crate::exit::CHECKS_FAILED,
@@ -121,12 +134,14 @@ pub async fn run(
     })
 }
 
-/// Header, [`run_fixes`] with real commands, then the summary
+/// Header, [`run_fixes`] with real commands, then the summary (the no-fix
+/// message when no fix ran, see [`run`] for `filtered_out`)
 async fn print_and_fix(
     config: CiConfig,
     changed_files: &ChangedFiles,
     project_root: &Path,
     verify: Option<Vec<CheckToRun>>,
+    filtered_out: bool,
     summary: &mut FixSummary,
 ) -> Printed {
     cprintln!(
@@ -148,7 +163,8 @@ async fn print_and_fix(
     .await?;
 
     if summary.fix_count == 0 {
-        return cprintln!("\x1b[33mNo fix commands found in config.\x1b[0m");
+        let message = no_fix_message(summary.fix_checks, filtered_out);
+        return cprintln!("\x1b[33m{message}\x1b[0m");
     }
     cprintln!("\x1b[1m── Summary ──\x1b[0m")?;
     cprintln!("{}", format_summary(summary))
@@ -175,6 +191,7 @@ async fn run_fixes(
         project_root,
         executor: executor.as_ref(),
     };
+    summary.fix_checks = count_fix_checks(&config);
     summary.verify = verify.is_some();
 
     let mut fixed = Vec::new();
@@ -188,6 +205,27 @@ async fn run_fixes(
 
     summary.elapsed = start_time.elapsed();
     Ok(())
+}
+
+/// Why no fix command ran: the config has none (`filtered_out`: `--only` /
+/// `--group` left out the ones it has), or none of its `fix_checks` checks
+/// with one had a file for its `{files}` (no match, or only deleted /
+/// `files_filter`-dropped ones)
+fn no_fix_message(fix_checks: usize, filtered_out: bool) -> String {
+    match (fix_checks, filtered_out) {
+        (0, false) => "No fix commands in config.".to_string(),
+        (0, true) => "No fix commands in the selected checks.".to_string(),
+        (n, _) => {
+            let checks = match n {
+                1 => "1 check".to_string(),
+                n => format!("{n} checks"),
+            };
+            format!(
+                "No fix commands apply to the changed files \
+                 ({checks} with a fix command, no eligible files for {{files}})."
+            )
+        }
+    }
 }
 
 /// Colored summary line: fix counts, then verification counts when on
@@ -237,6 +275,14 @@ fn resolve_check_fix(
         return None;
     }
     Some(resolve_fix_command(fix_command, &matching_files))
+}
+
+/// Checks of `config` with a `fix_command`
+pub fn count_fix_checks(config: &CiConfig) -> usize {
+    config
+        .iter_checks()
+        .filter(|(_, _, check)| check.fix_command.is_some())
+        .count()
 }
 
 /// Whether fix mode would run any fix command
@@ -670,6 +716,39 @@ mod tests {
         assert_eq!(
             format_summary(&summary),
             "\x1b[33mAll 2 fixes passed, 1/2 verified, 1 warning in 0s\x1b[0m"
+        );
+    }
+
+    /// #325: no fix ran because the config has none, or `--only` /
+    /// `--group` left out the ones it has
+    #[rstest::rstest]
+    #[case::config(false, "No fix commands in config.")]
+    #[case::selection(true, "No fix commands in the selected checks.")]
+    fn test_no_fix_message_without_fix_commands(
+        #[case] filtered_out: bool,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(no_fix_message(0, filtered_out), expected);
+    }
+
+    /// #325: no fix ran because none of the checks with one matched a
+    /// file for `{files}`; filtered or not, they are counted (singular for one)
+    #[rstest::rstest]
+    #[case::one(1, false, "1 check")]
+    #[case::one_filtered(1, true, "1 check")]
+    #[case::many(3, false, "3 checks")]
+    #[case::many_filtered(2, true, "2 checks")]
+    fn test_no_fix_message_none_matched(
+        #[case] fix_checks: usize,
+        #[case] filtered_out: bool,
+        #[case] checks: &str,
+    ) {
+        assert_eq!(
+            no_fix_message(fix_checks, filtered_out),
+            format!(
+                "No fix commands apply to the changed files \
+                 ({checks} with a fix command, no eligible files for {{files}})."
+            )
         );
     }
 

@@ -127,10 +127,11 @@ mod local_mode {
 
     #[test]
     fn local_file_keeps_plain_scalars_as_written() {
-        // Edge case: plain-scalar `1.10` key and value; a local file that
-        // sets only `max_parallel` must not turn them into `1.1`
+        // Edge case: plain-scalar `1.10` key (values are quoted strings since
+        // #338); a local file that sets only `max_parallel` must not turn
+        // either into `1.1`
         let config = format!(
-            "{}        env: {{V: 1.10}}\nlocal:\n  env: {{1.10: original}}\n",
+            "{}        env: {{V: '1.10'}}\nlocal:\n  env: {{1.10: original}}\n",
             local_yaml("env -0 > check.env")
         );
         let tmp = project(&config, false);

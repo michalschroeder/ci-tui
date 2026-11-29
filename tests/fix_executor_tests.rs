@@ -214,6 +214,71 @@ async fn skips_fix_when_files_placeholder_has_no_matches() {
     assert_eq!(summary.fix_count, 0);
 }
 
+/// #325: `{files}` fixes in two groups (`lint.fmt` for `.rs`,
+/// `analysis.stan` for `.php`), `lint.clippy` without one
+fn two_fix_checks_config() -> ci_tui::config::CiConfig {
+    let check = common::configs::CheckBuilder::new;
+    let fmt = check("Format", "cargo fmt --check {files}").with_fix_command("cargo fmt {files}");
+    let stan = check("Stan", "phpstan {files}").with_fix_command("phpcbf {files}");
+    common::configs::ConfigBuilder::new()
+        .with_file_pattern("rust", r"\.rs$", None)
+        .with_file_pattern("php", r"\.php$", None)
+        .with_check("lint", "fmt", fmt.with_file_pattern_trigger("rust").build())
+        .with_check("lint", "clippy", check("Clippy", "cargo clippy").build())
+        .with_check(
+            "analysis",
+            "stan",
+            stan.with_file_pattern_trigger("php").build(),
+        )
+        .build()
+}
+
+/// Fix summary of [`two_fix_checks_config`] narrowed by `--only` /
+/// `--group`, with `files` changed; no command may run
+async fn unmatched_fix_summary(files: &[&str], only: &[&str], groups: &[&str]) -> FixSummary {
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+    let mut config = two_fix_checks_config();
+    ci_tui::filter::apply(&mut config, &ids(only), &ids(groups)).unwrap();
+    let mut mock = MockCommandExecutor::new();
+    mock.expect_execute().times(0);
+    let changed = ChangedFiles {
+        files: ids(files),
+        base_ref: "main".into(),
+        ..Default::default()
+    };
+    run_with_executor(config, changed, "/app".into(), None, Arc::new(mock))
+        .await
+        .unwrap()
+}
+
+/// #325: checks with a `fix_command` count whether their `{files}` fix ran
+/// or not: a change none of them matches, a clean tree
+#[rstest::rstest]
+#[case::unmatched_change(&["README.md"])]
+#[case::clean_tree(&[])]
+#[tokio::test]
+async fn fix_checks_counts_fix_commands_that_did_not_run(#[case] files: &[&str]) {
+    let summary = unmatched_fix_summary(files, &[], &[]).await;
+    assert_eq!((summary.fix_count, summary.fix_checks), (0, 2));
+}
+
+/// #325: only the checks `--only` / `--group` kept count
+#[rstest::rstest]
+#[case::only_without_fix(&["clippy"], &[], 0)]
+#[case::group_with_one(&[], &["analysis"], 1)]
+#[case::only_in_group(&["fmt", "stan"], &["lint"], 1)]
+#[tokio::test]
+async fn fix_checks_counts_only_the_narrowed_config(
+    #[case] only: &[&str],
+    #[case] groups: &[&str],
+    #[case] expected: usize,
+) {
+    let summary = unmatched_fix_summary(&["README.md"], only, groups).await;
+    assert_eq!((summary.fix_count, summary.fix_checks), (0, expected));
+}
+
 /// `src/main.rs` changed
 fn main_rs_changed() -> ChangedFiles {
     ChangedFiles {
