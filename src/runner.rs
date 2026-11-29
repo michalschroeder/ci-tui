@@ -1339,14 +1339,19 @@ impl CheckRunner {
 /// Run check groups sequentially, sending events via the channel; once the
 /// run stops (aborting pre-command, failed check of a `stop_on_failure`
 /// group: [`RunStop`]; the latter sends [`RunnerEvent::RunStopped`] after
-/// its `GroupFinished`), later groups are reported as not run
+/// its `GroupFinished`), later groups are reported as not run. Each group
+/// after the first starts only once the receiver took every event sent so
+/// far ([`events_taken`])
 async fn run_check_groups<'a>(
     runner: &CheckRunner,
     grouped: Vec<(&'a str, Vec<&'a CheckToRun>)>,
     event_tx: &mpsc::Sender<RunnerEvent>,
 ) -> Result<()> {
-    let mut groups = grouped.into_iter();
-    for (group_name, group_checks) in groups.by_ref() {
+    let mut groups = grouped.into_iter().enumerate();
+    for (i, (group_name, group_checks)) in groups.by_ref() {
+        if i > 0 {
+            events_taken(event_tx).await;
+        }
         let _ = event_tx
             .send(RunnerEvent::GroupStarted {
                 group: group_name.to_string(),
@@ -1373,11 +1378,25 @@ async fn run_check_groups<'a>(
             };
             let _ = event_tx.send(event).await;
         }
-        report_stopped(runner, &stop, groups, event_tx).await;
+        report_stopped(runner, &stop, groups.map(|(_, group)| group), event_tx).await;
         break;
     }
     let _ = event_tx.send(RunnerEvent::AllFinished).await;
     Ok(())
+}
+
+/// Wait until the receiver took every event queued on `event_tx` (all its
+/// slots free; at once when the receiver is gone). A group boundary: the
+/// buffered channel would otherwise let the run go ahead into the next
+/// group (its pre-commands, checks) before the previous group's events
+/// were handled. `--fix` verification handles each event (prints it) in
+/// the task that runs the runner, so "taken" means printed, or the print
+/// failed and the run is dropped before it gets here again. The TUI's
+/// main loop keeps taking events (also while a viewer is open): a
+/// negligible wait. A caller must take the events while the run goes on,
+/// not only after it.
+async fn events_taken(event_tx: &mpsc::Sender<RunnerEvent>) {
+    drop(event_tx.reserve_many(event_tx.max_capacity()).await);
 }
 
 /// Report the `groups` the run's `stop` kept from running: the

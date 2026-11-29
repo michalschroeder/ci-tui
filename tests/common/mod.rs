@@ -62,6 +62,20 @@ pub async fn collect_events(
     events
 }
 
+/// Await `run` (a `CheckRunner::run_checks` sending into `rx`'s channel)
+/// while taking its events, as a real receiver does: the runner starts
+/// each group after the first only once the events so far were taken.
+/// Every event, in order.
+#[allow(dead_code)]
+pub async fn run_collecting(
+    run: impl std::future::Future<Output = anyhow::Result<()>>,
+    rx: tokio::sync::mpsc::Receiver<ci_tui::runner::RunnerEvent>,
+) -> Vec<ci_tui::runner::RunnerEvent> {
+    let (result, events) = tokio::join!(run, collect_events(rx));
+    result.unwrap();
+    events
+}
+
 /// Reason of the `PreCommandSkipped` event for pre-command `pre`, if any
 #[allow(dead_code)]
 pub fn skipped_reason(events: &[ci_tui::runner::RunnerEvent], pre: &str) -> Option<String> {

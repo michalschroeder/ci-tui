@@ -52,14 +52,39 @@ fn run_full(dir: &Path, args: &[&str]) -> Output {
     spawn(dir, args, full.into()).wait_with_output().unwrap()
 }
 
+/// Run with stdout `/dev/full` and stderr a pipe whose reader is closed:
+/// every write to either fails
+fn run_full_no_stderr(dir: &Path, args: &[&str]) -> Output {
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    ci_tui_command(dir)
+        .args(args)
+        .stdout(full)
+        .stderr(writer)
+        .output()
+        .unwrap()
+}
+
 /// Run with stdout a pipe nobody reads, closed once file `marker` exists
 /// in `dir` (asserted, 20 s at most); then file `gate` is created
 /// ([`AWAIT_GATE`]). The output and the run time.
 fn run_cut_at(dir: &Path, args: &[&str], marker: &str) -> (Output, Duration) {
+    run_cut_after(dir, args, marker, Duration::ZERO)
+}
+
+/// [`run_cut_at`], closing stdout `settle` after `marker` showed up (time
+/// for ci-tui to take what then happens, e.g. a check exiting after
+/// writing the marker)
+fn run_cut_after(dir: &Path, args: &[&str], marker: &str, settle: Duration) -> (Output, Duration) {
     let start = Instant::now();
     let (reader, writer) = std::io::pipe().unwrap();
     let child = spawn(dir, args, writer.into());
     let seen = wait_until(Duration::from_secs(20), || dir.join(marker).exists());
+    std::thread::sleep(settle);
     drop(reader);
     write(dir, "gate", "");
     let out = child.wait_with_output().unwrap();
@@ -149,9 +174,69 @@ fn simple_cut_still_writes_report_file_with_results_so_far() {
     let (out, _) = run_cut_at(tmp.path(), &args, "c2_started");
     assert_code(&out, exit::CHECKS_FAILED);
     let report = std::fs::read_to_string(tmp.path().join("r.json")).unwrap();
-    assert!(report.contains(r#""id": "c1""#), "{report}");
-    assert!(report.contains(r#""id": "c2""#), "{report}");
-    assert!(!report.contains(r#""id": "c3""#), "{report}");
+    let doc: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(doc["summary"]["incomplete"], true, "{report}");
+    assert_eq!(doc["summary"]["not_run"], 1, "{report}");
+    let statuses: Vec<(&str, &str)> = doc["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["id"].as_str().unwrap(), c["status"].as_str().unwrap()))
+        .collect();
+    let expected = [("c1", "failed"), ("c2", "passed"), ("c3", "not_run")];
+    assert_eq!(statuses, expected, "{report}");
+}
+
+/// Guard: a run that was not cut off says so
+#[test]
+fn simple_report_file_of_full_run_is_complete() {
+    let tmp = project(&local_yaml("'true'"), false);
+    let args = [
+        "--simple", "--files", "a.rs", "--format", "json", "--output", "r.json",
+    ];
+    let out = common::run_ci_tui(tmp.path(), &args);
+    assert_code(&out, exit::SUCCESS);
+    let report = std::fs::read_to_string(tmp.path().join("r.json")).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(doc["summary"]["incomplete"], false, "{report}");
+    assert_eq!(doc["summary"]["not_run"], 0, "{report}");
+}
+
+/// Edge case: `g1`'s pre-command `p1` (`on_failure: abort`) waits for the
+/// gate, then fails; its checks and group `g2`'s must never run
+fn abort_after_gate() -> String {
+    format!(
+        "{YAML_HEAD}runner: local
+checks:
+  g1:
+    pre_commands:
+      - name: p1
+        command: touch p1_started; {AWAIT_GATE}; exit 1
+    checks:
+      c1:
+        name: C1
+        command: touch c1_ran
+  g2:
+    checks:
+      c2:
+        name: C2
+        command: touch c2_ran
+"
+    )
+}
+
+/// The failed pre-command's line is the write that hits the closed pipe:
+/// its checks still count as blocked (failed)
+#[test]
+fn simple_cut_at_aborting_pre_command_exits_1() {
+    let tmp = project(&abort_after_gate(), false);
+    let args = ["--simple", "--no-color", "--files", "a.rs"];
+    let (out, _) = run_cut_at(tmp.path(), &args, "p1_started");
+    assert_code(&out, exit::CHECKS_FAILED);
+    assert_no_panic(&out);
+    for never in ["c1_ran", "c2_ran"] {
+        assert!(!tmp.path().join(never).exists(), "{never} ran");
+    }
 }
 
 /// Edge case: group `g1`'s pre-command `p1` fails ignored with a line
@@ -391,4 +476,107 @@ checks:
         .unwrap();
     assert_code(&out, exit::SUCCESS);
     assert!(stdout(&out).contains(r#""version": 1"#), "{}", stdout(&out));
+}
+
+/// Stdout and stderr both fail: the stdout error has nowhere to go, the
+/// exit code still says it
+#[rstest::rstest]
+#[case::schema(&["schema", "--no-color"])]
+#[case::simple(&["--simple", "--no-color", "--files", "a.rs"])]
+fn stdout_and_stderr_failing_exits_3(#[case] args: &[&str]) {
+    let tmp = project(&local_yaml("touch ran"), false);
+    let out = run_full_no_stderr(tmp.path(), args);
+    assert_code(&out, exit::ENV_ERROR);
+    assert!(!tmp.path().join("ran").exists());
+}
+
+/// Guard: a JSON report on a closed stdout is a write error (exit 3) unless
+/// a check failed, which decides the exit code (1)
+#[rstest::rstest]
+#[case::check_failed("'false'", exit::CHECKS_FAILED)]
+#[case::checks_passed("'true'", exit::ENV_ERROR)]
+fn json_report_on_closed_stdout(#[case] command: &str, #[case] code: i32) {
+    let tmp = project(&local_yaml(command), false);
+    let out = run_closed(tmp.path(), &["--format", "json", "--files", "a.rs"]);
+    assert_code(&out, code);
+    assert_no_panic(&out);
+    let err = stderr(&out);
+    assert!(err.contains("Failed to write report to stdout"), "{err}");
+}
+
+/// Edge case: parallel verify group: allowed failure `a` prints a line
+/// larger than a pipe buffer at once (the print blocks: nobody reads),
+/// required `b` fails later, its result queued behind that print
+fn fix_verify_queued_failure() -> String {
+    format!(
+        "{YAML_HEAD}runner: local
+checks:
+  g:
+    parallel: true
+    checks:
+      a:
+        name: A
+        command: {BIG_LINE}; exit 1
+        allow_failure: true
+        fix_command: 'true'
+      b:
+        name: B
+        command: sleep 0.5; touch b_done; exit 1
+        fix_command: 'true'
+"
+    )
+}
+
+/// Shell: print a 200 KB line (more than a pipe buffer)
+const BIG_LINE: &str = "head -c 200000 /dev/zero | tr '\\0' x";
+
+#[test]
+fn fix_counts_verification_queued_when_stdout_closed() {
+    let tmp = project(&fix_verify_queued_failure(), false);
+    let args = ["--fix", "--no-color", "--files", "a.rs"];
+    // `b` exits right after its marker: give its result time to queue
+    let settle = Duration::from_secs(1);
+    let (out, _) = run_cut_after(tmp.path(), &args, "b_done", settle);
+    assert_code(&out, exit::CHECKS_FAILED);
+    assert_no_panic(&out);
+}
+
+/// Edge case: verify group `g1`'s check `a` waits for the gate, then fails
+/// with a large line; group `g2`'s pre-command touches `p2_ran`
+fn fix_verify_two_groups() -> String {
+    format!(
+        "{YAML_HEAD}runner: local
+checks:
+  g1:
+    checks:
+      a:
+        name: A
+        command: touch a_started; {AWAIT_GATE}; {BIG_LINE}; exit 1
+        fix_command: 'true'
+  g2:
+    pre_commands:
+      - name: p2
+        command: touch p2_ran
+    checks:
+      b:
+        name: B
+        command: 'true'
+        fix_command: 'true'
+"
+    )
+}
+
+/// The verification run does not go ahead into the next group before the
+/// previous group's results were printed
+#[test]
+fn fix_cut_at_group_end_starts_no_next_group() {
+    let tmp = project(&fix_verify_two_groups(), false);
+    let args = ["--fix", "--no-color", "--files", "a.rs"];
+    let (out, _) = run_cut_at(tmp.path(), &args, "a_started");
+    assert_code(&out, exit::CHECKS_FAILED);
+    assert_no_panic(&out);
+    assert!(
+        !tmp.path().join("p2_ran").exists(),
+        "g2's pre-command ran after the cut"
+    );
 }

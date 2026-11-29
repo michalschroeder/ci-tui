@@ -12,9 +12,16 @@
 //! run selected (not on-demand / skipped), through [`CheckRunner`] like a
 //! normal run (group order, pre-commands, parallel limits).
 //!
-//! A failed stdout write stops the run at once (see [`crate::color`]): the
-//! running fix command or verification is killed, nothing later starts, no
-//! summary is printed.
+//! A failed stdout write (see [`crate::color`]) stops the run at that
+//! write, i.e. at the next line after a reader went away: the running fix
+//! command or verification is killed (except a command run via `docker
+//! exec` in an already running Compose container: only the local client is
+//! killed, the command finishes inside the container), nothing later
+//! starts (the runner starts a verification group only once the previous
+//! one's events were printed), no summary is printed. Every fix and
+//! verification that finished counts, also one whose line was never
+//! printed (still queued when the write failed), and so do the
+//! verifications a failed pre-command blocked.
 //!
 //! # Exit Codes
 //!
@@ -33,7 +40,7 @@ use crate::git::ChangedFiles;
 use crate::report;
 use crate::runner::{
     CachingExecutor, CheckResult, CheckRunner, CheckStatus, CommandExecutor, ExecTarget,
-    RunnerEvent,
+    PreCommandOutcome, RunnerEvent,
 };
 use crate::utils::time;
 use anyhow::Result;
@@ -171,7 +178,7 @@ async fn print_and_fix(
 }
 
 /// Fix commands, then the verification of passing ones against `verify`,
-/// counting into `summary`. A failed stdout write stops the run at once:
+/// counting into `summary`. A failed stdout write stops the run there:
 /// the running command is killed (its future dropped), nothing later
 /// starts.
 async fn run_fixes(
@@ -384,7 +391,11 @@ async fn verify_fixes(
         }
     }
 
-    let mut not_run: Vec<String> = checks.iter().map(|c| c.id().to_string()).collect();
+    let mut tally = VerifyTally {
+        checks: selected,
+        not_run: checks.iter().map(|c| c.id().to_string()).collect(),
+        failed_setups: Vec::new(),
+    };
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     // `tx` dropped when the run ends, ending `report`
     let run = async move {
@@ -393,28 +404,85 @@ async fn verify_fixes(
     };
     let report = async {
         while let Some(event) = rx.recv().await {
-            on_verify_event(event, selected, &mut not_run, summary)?;
+            tally.count(&event, summary);
+            print_verify_event(&event, selected)?;
         }
         Ok(())
     };
-    tokio::try_join!(run, report)?;
+    if let Err(e) = tokio::try_join!(run, report) {
+        // The run is dropped (its checks killed): count what it sent before
+        while let Ok(event) = rx.try_recv() {
+            tally.count(&event, summary);
+        }
+        tally.count_blocked(summary);
+        return Err(e);
+    }
 
-    for id in not_run {
-        let result = CheckResult::blocked(&id, "Not run: the runner reported no result");
-        verified_result(&result, selected, summary)?;
+    for id in tally.not_run {
+        let result = CheckResult::blocked(&id, NO_RESULT);
+        count_verified(&result, selected, summary);
+        cprint!("{}", format_verify_result(&result, Severity::Error))?;
     }
     cprintln!()
 }
 
-/// Count a verification `result` into `summary` and print it; a
-/// [`Severity::Warning`] (check looked up in `checks`) does not fail the run
-fn verified_result(
-    result: &CheckResult,
-    checks: &[CheckToRun],
-    summary: &mut FixSummary,
-) -> Printed {
-    let severity = severity_in(checks, result);
-    let count = match severity {
+/// Why a verified check has no result (the runner reported none)
+const NO_RESULT: &str = "Not run: the runner reported no result";
+
+/// What a verification run reported so far, counted whether or not it gets
+/// printed
+struct VerifyTally<'a> {
+    /// The selected checks (severity lookup)
+    checks: &'a [CheckToRun],
+    /// Verified checks without a result yet
+    not_run: Vec<String>,
+    /// Groups a failed pre-command stopped (`on_failure: abort` /
+    /// `skip_group`)
+    failed_setups: Vec<String>,
+}
+
+impl VerifyTally<'_> {
+    /// Count `event` into `summary`: a finished check (dropped from
+    /// `not_run`), or a group's failed setup. A failed pre-command does not
+    /// fail the run itself: the checks it kept from running do
+    fn count(&mut self, event: &RunnerEvent, summary: &mut FixSummary) {
+        match event {
+            RunnerEvent::CheckFinished { result } => self.finished(result, summary),
+            RunnerEvent::PreCommandFinished {
+                group,
+                outcome: PreCommandOutcome::Failed { .. },
+                ..
+            } => self.failed_setups.push(group.clone()),
+            _ => (),
+        }
+    }
+
+    fn finished(&mut self, result: &CheckResult, summary: &mut FixSummary) {
+        self.not_run.retain(|id| *id != result.check_id);
+        count_verified(result, self.checks, summary);
+    }
+
+    /// After the run was dropped: count the checks without a result of a
+    /// group whose setup failed as not run (failures), as the runner would
+    /// have reported them
+    fn count_blocked(&self, summary: &mut FixSummary) {
+        let blocked = self.not_run.iter().filter(|id| self.setup_failed(id));
+        for id in blocked {
+            count_verified(&CheckResult::blocked(id, NO_RESULT), self.checks, summary);
+        }
+    }
+
+    /// Check `id`'s group had a failed setup
+    fn setup_failed(&self, id: &str) -> bool {
+        let check = self.checks.iter().find(|c| c.id() == id);
+        check.is_some_and(|c| self.failed_setups.iter().any(|g| g == c.group()))
+    }
+}
+
+/// Count a verification `result` into `summary`; a [`Severity::Warning`]
+/// (check looked up in `checks`) does not fail the run
+fn count_verified(result: &CheckResult, checks: &[CheckToRun], summary: &mut FixSummary) {
+    let count = match severity_in(checks, result) {
         _ if result.status == CheckStatus::Passed => &mut summary.verify_pass_count,
         Severity::Warning => &mut summary.verify_warning_count,
         _ => {
@@ -423,7 +491,6 @@ fn verified_result(
         }
     };
     *count += 1;
-    cprint!("{}", format_verify_result(result, severity))
 }
 
 /// Count and print a passing fix not verified, with the `reason`
@@ -432,26 +499,19 @@ fn unverified(check_id: &str, reason: &str, summary: &mut FixSummary) -> Printed
     cprintln!("{}", format_unverified(check_id, reason))
 }
 
-/// Print a verification run event (check started / finished, failed or
-/// ignored pre-command with its output, skipped pre-command with the
-/// reason; others are ignored), counting a finished check (of `checks`)
-/// into `summary` and dropping it from `not_run`. A failed pre-command does
-/// not fail the run itself: the checks it kept from running do
-fn on_verify_event(
-    event: RunnerEvent,
-    checks: &[CheckToRun],
-    not_run: &mut Vec<String>,
-    summary: &mut FixSummary,
-) -> Printed {
+/// Print a verification run event: check started / finished (a finished
+/// one of `checks` with its output), failed or ignored pre-command with its
+/// output, skipped pre-command with the reason; others print nothing
+fn print_verify_event(event: &RunnerEvent, checks: &[CheckToRun]) -> Printed {
     match event {
         RunnerEvent::CheckStarted { check_id } => {
             cprintln!("  \x1b[33m●\x1b[0m {check_id} \x1b[90m(verifying...)\x1b[0m")
         }
         RunnerEvent::CheckFinished { result } => {
-            not_run.retain(|id| *id != result.check_id);
-            verified_result(&result, checks, summary)
+            let severity = severity_in(checks, result);
+            cprint!("{}", format_verify_result(result, severity))
         }
-        event => match report::format_pre_command_event(&event) {
+        event => match report::format_pre_command_event(event) {
             Some(line) => cprint!("{line}"),
             None => Ok(()),
         },

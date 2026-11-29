@@ -631,7 +631,7 @@ mod check_runner_tests {
         CheckRunner, CommandOutput, MockCommandExecutor, PreCommandOutcome, RunnerEvent,
     };
     use common::configs::ConfigBuilder;
-    use common::{collect_events, make_on_demand_check, make_widget_check};
+    use common::{collect_events, make_on_demand_check, make_widget_check, run_collecting};
     use std::path::Path;
     use std::sync::Arc;
 
@@ -668,9 +668,7 @@ mod check_runner_tests {
         let (tx, rx) = tokio::sync::mpsc::channel(100);
         let checks = vec![make_widget_check("check1", "group1", "Check 1", false)];
 
-        runner.run_checks(checks, tx).await.unwrap();
-
-        let events = collect_events(rx).await;
+        let events = run_collecting(runner.run_checks(checks, tx), rx).await;
 
         // Verify event order for sequential execution:
         // GroupStarted -> CheckStarted -> CheckFinished -> GroupFinished -> AllFinished
@@ -738,9 +736,7 @@ mod check_runner_tests {
             "On Demand",
         )];
 
-        runner.run_checks(checks, tx).await.unwrap();
-
-        let events = collect_events(rx).await;
+        let events = run_collecting(runner.run_checks(checks, tx), rx).await;
 
         // Verify no CheckStarted or CheckFinished events for on-demand check
         let has_check_started = events.iter().any(|e| {
@@ -795,9 +791,7 @@ mod check_runner_tests {
         let (tx, rx) = tokio::sync::mpsc::channel(100);
         let checks = vec![make_widget_check("clippy", "lint", "Clippy", false)];
 
-        runner.run_checks(checks, tx).await.unwrap();
-
-        let events = collect_events(rx).await;
+        let events = run_collecting(runner.run_checks(checks, tx), rx).await;
 
         // Verify PreCommandStarted and PreCommandFinished events are sent
         let has_pre_started = events.iter().any(|e| {
@@ -842,9 +836,7 @@ mod check_runner_tests {
         let (tx, rx) = tokio::sync::mpsc::channel(100);
         let checks = vec![make_widget_check("clippy", "lint", "Clippy", false)];
 
-        runner.run_checks(checks, tx).await.unwrap();
-
-        let events = collect_events(rx).await;
+        let events = run_collecting(runner.run_checks(checks, tx), rx).await;
         let pre_output = events.iter().find_map(|e| match e {
             RunnerEvent::PreCommandFinished { output, .. } => Some(output.clone()),
             _ => None,
@@ -890,9 +882,7 @@ mod check_runner_tests {
         let runner = CheckRunner::with_executor(config, Path::new("/tmp"), Arc::new(mock));
         let (tx, rx) = tokio::sync::mpsc::channel(100);
         let checks = vec![make_widget_check("clippy", "lint", "Clippy", false)];
-        runner.run_checks(checks, tx).await.unwrap();
-
-        let events = collect_events(rx).await;
+        let events = run_collecting(runner.run_checks(checks, tx), rx).await;
         assert!(
             events.iter().any(|e| matches!(e,
             RunnerEvent::PreCommandFinished { name, outcome: PreCommandOutcome::Passed, .. } if name == "warmup"))
@@ -925,9 +915,7 @@ mod check_runner_tests {
         let (tx, rx) = tokio::sync::mpsc::channel(100);
         let checks = vec![make_widget_check("clippy", "lint", "Clippy", false)];
 
-        runner.run_checks(checks, tx).await.unwrap();
-
-        let events = collect_events(rx).await;
+        let events = run_collecting(runner.run_checks(checks, tx), rx).await;
 
         // Verify pre-command failure stops execution
         let has_pre_failed = events.iter().any(|e| {
@@ -990,9 +978,7 @@ mod check_runner_tests {
         let (tx, rx) = tokio::sync::mpsc::channel(100);
         let checks = vec![make_widget_check("clippy", "lint", "Clippy", false)];
 
-        runner.run_checks(checks, tx).await.unwrap();
-
-        let events = collect_events(rx).await;
+        let events = run_collecting(runner.run_checks(checks, tx), rx).await;
 
         // Pre-command should have been started and finished with success=false
         let has_pre_started = events.iter().any(|e| {
@@ -1042,9 +1028,7 @@ mod check_runner_tests {
         let (tx, rx) = tokio::sync::mpsc::channel(100);
         let checks = vec![make_on_demand_check("expensive", "lint", "Expensive")];
 
-        runner.run_checks(checks, tx).await.unwrap();
-
-        let events = collect_events(rx).await;
+        let events = run_collecting(runner.run_checks(checks, tx), rx).await;
 
         // No PreCommand events — has_runnable=false
         assert!(
@@ -1084,9 +1068,7 @@ mod check_runner_tests {
         let runner = CheckRunner::with_executor(config, Path::new("/tmp"), Arc::new(mock));
         let (tx, rx) = tokio::sync::mpsc::channel(100);
 
-        runner.run_checks(checks, tx).await.unwrap();
-
-        let events = collect_events(rx).await;
+        let events = run_collecting(runner.run_checks(checks, tx), rx).await;
         let ran = |e: &&RunnerEvent| {
             matches!(
                 e,
@@ -1298,8 +1280,7 @@ mod check_runner_tests {
             make_widget_check("s0", "s", "S", false),
         ];
         let (tx, rx) = tokio::sync::mpsc::channel(100);
-        runner.run_checks(checks, tx).await.unwrap();
-        let events = collect_events(rx).await;
+        let events = run_collecting(runner.run_checks(checks, tx), rx).await;
 
         let pos = |pred: &dyn Fn(&RunnerEvent) -> bool| events.iter().position(pred);
         let queued =
@@ -2156,5 +2137,42 @@ mod real_executor_tests {
             "stderr: {}",
             output.stderr
         );
+    }
+}
+
+mod group_barrier_tests {
+    use super::*;
+    use ci_tui::runner::{CheckRunner, RealCommandExecutor, RunnerEvent};
+    use common::configs::{CheckBuilder, ConfigBuilder};
+    use common::{collect_events, select_for_a_txt, wait_until};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// Group `g2` starts only once the receiver took `g1`'s events, though
+    /// the channel has room for all of them
+    #[tokio::test(flavor = "multi_thread")]
+    async fn next_group_waits_until_events_are_taken() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = ConfigBuilder::new()
+            .with_check("g1", "c1", CheckBuilder::new("C1", "touch c1_ran").build())
+            .with_check("g2", "c2", CheckBuilder::new("C2", "touch c2_ran").build())
+            .build();
+        config.runner = local_sh();
+        let checks = select_for_a_txt(&config, tmp.path());
+        let executor = Arc::new(RealCommandExecutor);
+        let runner = CheckRunner::with_executor(config, tmp.path(), executor);
+        let (tx, rx) = tokio::sync::mpsc::channel(100);
+        let run = tokio::spawn(async move { runner.run_checks(checks, tx).await });
+
+        let (c1, c2) = (tmp.path().join("c1_ran"), tmp.path().join("c2_ran"));
+        assert!(wait_until(Duration::from_secs(10), || c1.exists()));
+        // Nothing read yet: give a run that does not wait time to go on
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!c2.exists(), "g2 started before g1's events were taken");
+
+        let events = collect_events(rx).await;
+        run.await.unwrap().unwrap();
+        assert!(c2.exists(), "g2 never ran");
+        assert!(matches!(events.last(), Some(RunnerEvent::AllFinished)));
     }
 }

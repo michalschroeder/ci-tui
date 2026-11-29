@@ -8,6 +8,14 @@ use ci_tui::{
 };
 use std::io::IsTerminal;
 
+/// `eprintln!` that never panics: a failed stderr write (closed pipe, full
+/// disk) is ignored, there is nowhere left to report it
+macro_rules! stderr_line {
+    ($($arg:tt)*) => {
+        color::write_stderr(&format!("{}\n", format_args!($($arg)*)))
+    };
+}
+
 fn git_detect_changes_or_exit(
     exec_root: &std::path::Path,
     git_config: &ci_tui::config::GitConfig,
@@ -20,10 +28,10 @@ fn git_detect_changes_or_exit(
         (false, None) => git::detect_changes(exec_root, git_config),
     };
     result.unwrap_or_else(|e| {
-        eprintln!("Error: {e:#}");
+        stderr_line!("Error: {e:#}");
         // Any other git error says what is wrong; a hint would blame the base ref
         if e.is::<git::BaseRefNotFound>() {
-            eprintln!("\n{}", base_ref_hint(base_override));
+            stderr_line!("\n{}", base_ref_hint(base_override));
         }
         std::process::exit(exit::ENV_ERROR);
     })
@@ -92,7 +100,7 @@ fn cli_files(
 /// Console modes' non-fatal warnings, on stderr (stdout stays the output)
 fn print_warnings(warnings: &[String]) {
     for warning in warnings {
-        eprintln!("Warning: {warning}");
+        stderr_line!("Warning: {warning}");
     }
 }
 
@@ -100,7 +108,7 @@ fn print_warnings(warnings: &[String]) {
 /// when it cannot be resolved (e.g. `--files` outside a repo).
 fn local_exec_root(cwd: &std::path::Path) -> std::path::PathBuf {
     git::repo_root(cwd).unwrap_or_else(|e| {
-        eprintln!("Warning: {e:#}; running checks from the current directory");
+        stderr_line!("Warning: {e:#}; running checks from the current directory");
         cwd.to_path_buf()
     })
 }
@@ -141,7 +149,7 @@ fn main() {
         .map_err(anyhow::Error::from)
         .and_then(|runtime| runtime.block_on(run()));
     let code = result.unwrap_or_else(|e| {
-        eprintln!("Error: {e:?}");
+        stderr_line!("Error: {e:?}");
         exit::code_for(&e)
     });
     if code != exit::SUCCESS {
@@ -156,7 +164,7 @@ async fn interruptible(fut: impl std::future::Future<Output = Result<i32>>) -> R
     tokio::select! {
         result = fut => result,
         _ = tokio::signal::ctrl_c() => {
-            eprintln!("\nInterrupted");
+            stderr_line!("\nInterrupted");
             Ok(exit::INTERRUPTED)
         }
     }
@@ -212,7 +220,7 @@ async fn run() -> Result<i32> {
     let console = cli.list || cli.fix || simple_mode;
     let filter_notice = filter::describe(&cli.only, &cli.groups);
     if let Some(notice) = filter_notice.as_ref().filter(|_| console) {
-        eprintln!("{notice}");
+        stderr_line!("{notice}");
     }
 
     // Local mode runs commands from the repo root so repo-relative {files}
