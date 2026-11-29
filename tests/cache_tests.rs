@@ -64,6 +64,29 @@ checks:
                       - "tests/{path}_test.rs"
 "#;
 
+// Edge case: plain scalar `1.10` in an env map (a float to a `Value`).
+/// Local-mode config: `env` (triggered by `.rs` files) passes while `$A` is `1.10`
+const ENV_CONFIG: &str = r#"version: 2
+runner: local
+local:
+  shell: sh
+  env: {A: 1.10}
+git:
+  base_branch: main
+  fallback_branch: HEAD~1
+file_patterns:
+  rust:
+    pattern: '\.rs$'
+checks:
+  g:
+    checks:
+      env:
+        name: Env
+        command: "echo env >> runs.log; cat {files} > /dev/null; test \"$A\" = 1.10"
+        triggers:
+          file_pattern: rust
+"#;
+
 /// How often check `id` executed (lines it appended to `runs.log`)
 fn runs(dir: &std::path::Path, id: &str) -> usize {
     std::fs::read_to_string(dir.join("runs.log"))
@@ -126,7 +149,7 @@ fn different_matched_files_rerun() {
 
 #[rstest::rstest]
 #[case::setting("max_output_lines: 500\n", 2)]
-#[case::comment_only("# edited\n", 1)]
+#[case::comment_counts_too("# edited\n", 2)]
 #[case::ui_only_notify("notify: true\n", 1)]
 fn config_change_reruns_unless_irrelevant(#[case] added: &str, #[case] lint_runs: usize) {
     let tmp = project(CONFIG, true);
@@ -146,6 +169,33 @@ fn local_override_change_reruns_unless_irrelevant(#[case] local: &str, #[case] l
     write(tmp.path(), "ci-tui.local.yaml", local);
     simple_run(tmp.path(), &[]);
     assert_eq!(runs(tmp.path(), "lint"), lint_runs);
+}
+
+/// Guard, #312 repro: `1.10` → `1.1` once hashed alike, so the stale pass
+/// was served
+#[test]
+fn scalar_text_edit_reruns() {
+    let tmp = project(ENV_CONFIG, true);
+    assert_code(&simple_run(tmp.path(), &[]), exit::SUCCESS);
+    write(
+        tmp.path(),
+        "ci-tui.yaml",
+        &ENV_CONFIG.replace("A: 1.10", "A: 1.1"),
+    );
+    assert_code(&simple_run(tmp.path(), &[]), exit::CHECKS_FAILED);
+}
+
+/// A local file with only `notify` hashes like none, so it must not change
+/// what runs either (no merge through `Value`, #311)
+#[test]
+fn notify_only_local_file_keeps_config_and_pass() {
+    let tmp = project(ENV_CONFIG, true);
+    assert_code(&simple_run(tmp.path(), &[]), exit::SUCCESS);
+    write(tmp.path(), "ci-tui.local.yaml", "notify: true\n");
+    assert_code(&simple_run(tmp.path(), &[]), exit::SUCCESS);
+    assert_eq!(runs(tmp.path(), "env"), 1, "served from cache");
+    assert_code(&simple_run(tmp.path(), &["--no-cache"]), exit::SUCCESS);
+    assert_eq!(runs(tmp.path(), "env"), 2);
 }
 
 #[test]
