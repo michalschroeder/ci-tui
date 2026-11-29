@@ -968,12 +968,13 @@ fn check_version(version: u32) -> std::result::Result<(), String> {
 pub const LOCAL_CONFIG_FILE: &str = "ci-tui.local.yaml";
 
 /// Allowed shape of [`LOCAL_CONFIG_FILE`]: personal settings only, same
-/// paths as in the config. Serialized back to YAML and merged into the
-/// config's by [`merge_yaml`] before parsing, so mode rules still apply.
+/// paths as in the config. The [`applicable_overrides`] are serialized back
+/// to YAML and merged into the config's by [`merge_yaml`] before parsing,
+/// so mode rules still apply; `notify` is set on the parsed config.
 //
 // Alternative: apply the fields onto the parsed config; rejected, it would
 // repeat the docker mode rules of `RawDockerConfig`.
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct LocalOverrides {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -987,7 +988,7 @@ struct LocalOverrides {
 }
 
 /// `docker:` keys of [`LocalOverrides`]
-#[derive(Deserialize, Serialize)]
+#[derive(PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct DockerOverrides {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -997,7 +998,7 @@ struct DockerOverrides {
 }
 
 /// `local:` keys of [`LocalOverrides`]
-#[derive(Deserialize, Serialize)]
+#[derive(PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct EnvOverrides {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1051,17 +1052,24 @@ fn merge_yaml(base: &mut serde_yaml::Value, local: serde_yaml::Value) {
     }
 }
 
-/// `content` merged with `overrides`, parsed. `docker` overrides only
-/// adjust an existing `docker:` section (a `runner: local` config may have
-/// none): otherwise they are dropped from `overrides`, so the cache hash
-/// skips them too. Parsed from the text, not the value: `from_value`
-/// rejects plain scalars like `1` for string fields.
-fn parse_merged(content: &str, overrides: &mut LocalOverrides) -> Result<CiConfig> {
+/// The part of `local` that changes the config parsed from `content`: all
+/// but the UI-only `notify`, `docker` overrides only when there is a
+/// `docker:` section for them to adjust (a `runner: local` config may have
+/// none). Also what the cache hash covers of `local`.
+fn applicable_overrides(content: &str, local: LocalOverrides) -> Result<LocalOverrides> {
+    let base: serde_yaml::Value = serde_yaml::from_str(content)?;
+    Ok(LocalOverrides {
+        docker: local.docker.filter(|_| base.get("docker").is_some()),
+        notify: None,
+        ..local
+    })
+}
+
+/// `content` merged with `overrides`, parsed. Parsed from the text, not the
+/// value: `from_value` rejects plain scalars like `1` for string fields.
+fn parse_merged(content: &str, overrides: &LocalOverrides) -> Result<CiConfig> {
     let mut merged: serde_yaml::Value = serde_yaml::from_str(content)?;
-    if merged.get("docker").is_none() {
-        overrides.docker = None;
-    }
-    merge_yaml(&mut merged, serde_yaml::to_value(&*overrides)?);
+    merge_yaml(&mut merged, serde_yaml::to_value(overrides)?);
     Ok(serde_yaml::from_str(&serde_yaml::to_string(&merged)?)?)
 }
 
@@ -1081,9 +1089,16 @@ pub fn load_config(path: &Path) -> Result<CiConfig> {
         .with_context(|| format!("Failed to parse config file: {}", path.display()))
         .map_err(ConfigError)?;
     let local_path = path.with_file_name(LOCAL_CONFIG_FILE);
-    let mut overrides = read_overrides(&local_path).map_err(ConfigError)?;
-    if let Some(overrides) = &mut overrides {
-        config = parse_merged(&content, overrides)
+    let local = read_overrides(&local_path)
+        .map_err(ConfigError)?
+        .unwrap_or_default();
+    let notify = local.notify;
+    let overrides = applicable_overrides(&content, local).map_err(ConfigError)?;
+    // Merged only when something applies: the merge goes through a `Value`,
+    // which rewrites plain scalars (`1.10` → `1.1`, #311), while a file
+    // with nothing applicable hashes like none
+    if overrides != LocalOverrides::default() {
+        config = parse_merged(&content, &overrides)
             .with_context(|| {
                 format!(
                     "Failed to parse config file: {} with overrides from {}",
@@ -1093,27 +1108,24 @@ pub fn load_config(path: &Path) -> Result<CiConfig> {
             })
             .map_err(ConfigError)?;
     }
+    config.notify = notify.unwrap_or(config.notify);
     config
         .validate_and_compile()
         .with_context(|| format!("Invalid config file: {}", path.display()))
         .map_err(ConfigError)?;
-    config.source_hash = source_hash(&content, overrides).map_err(ConfigError)?;
+    config.source_hash = source_hash(&content, &overrides).map_err(ConfigError)?;
     Ok(config)
 }
 
 /// Result cache key input for the config: [`cache_text`] of the config
-/// file plus the YAML of the overrides that apply, without the UI-only
-/// `notify` (unset keys are left out, so a file setting none of the others
-/// hashes like no file).
+/// file plus the YAML of the [`applicable_overrides`] (unset keys are left
+/// out, so a file setting none of them hashes like no file).
 //
 // Alternative: hash the merged YAML re-serialized from a `Value`; rejected,
 // it normalizes plain scalars (`1.10` and `1.1` hashed alike, #312).
-fn source_hash(content: &str, overrides: Option<LocalOverrides>) -> Result<u64> {
+fn source_hash(content: &str, overrides: &LocalOverrides) -> Result<u64> {
     use std::hash::{DefaultHasher, Hash, Hasher};
-    let local = serde_yaml::to_string(&LocalOverrides {
-        notify: None,
-        ..overrides.unwrap_or_default()
-    })?;
+    let local = serde_yaml::to_string(overrides)?;
     let mut hasher = DefaultHasher::new();
     (&*cache_text(content), &local).hash(&mut hasher);
     Ok(hasher.finish())
@@ -1122,9 +1134,9 @@ fn source_hash(content: &str, overrides: Option<LocalOverrides>) -> Result<u64> 
 /// Config text the result cache key covers: `content` as written, without
 /// its top-level `notify:` entry (UI-only: toggling it keeps cached passes),
 /// so any other edit counts, a comment or formatting one too. The entry is
-/// cut by line (the `notify:` line plus the indented lines after it), then
-/// checked: the rest must parse as the config minus `notify`. If not (flow
-/// style, an odd layout, anchors), the full text counts.
+/// cut by line ([`without_notify_lines`]), then checked: the rest must
+/// parse as the config minus `notify`. If not (flow style, an odd layout,
+/// anchors), the full text counts.
 fn cache_text(content: &str) -> Cow<'_, str> {
     let stripped = without_notify_lines(content);
     if stripped.len() == content.len() || !only_notify_removed(content, &stripped) {
@@ -1133,18 +1145,36 @@ fn cache_text(content: &str) -> Cow<'_, str> {
     Cow::Owned(stripped)
 }
 
-/// `content` without lines starting with `notify:` and the indented lines
-/// after each
+/// `content` without its top-level `notify` entries: the key line
+/// ([`is_notify_key`]) and the indented lines after it. Blank and comment
+/// lines inside an entry are kept (a comment edit counts); any other line
+/// ends it.
 fn without_notify_lines(content: &str) -> String {
     let mut in_notify = false;
     let mut kept = String::with_capacity(content.len());
     for line in content.split_inclusive('\n') {
-        in_notify = line.starts_with("notify:") || (in_notify && line.starts_with(' '));
-        if !in_notify {
+        let trimmed = line.trim_start();
+        let blank_or_comment = trimmed.is_empty() || trimmed.starts_with('#');
+        if is_notify_key(line) {
+            in_notify = true;
+        } else if blank_or_comment {
+            kept.push_str(line);
+        } else if !(in_notify && line.starts_with(' ')) {
+            in_notify = false;
             kept.push_str(line);
         }
     }
     kept
+}
+
+/// Whether `line` starts a top-level `notify` entry: the key at column 0,
+/// plain or quoted, optional spaces, then `:` and a space or the line end
+fn is_notify_key(line: &str) -> bool {
+    ["notify", "\"notify\"", "'notify'"].iter().any(|key| {
+        line.strip_prefix(key)
+            .and_then(|rest| rest.trim_start_matches(' ').strip_prefix(':'))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    })
 }
 
 /// Whether `stripped` parses as the mapping `content` parses to, minus
@@ -3668,13 +3698,56 @@ checks:
         #[case::first(format!("notify: true\n{}", compose()))]
         #[case::trailing_comment(compose_with("notify: true # ping me"))]
         #[case::value_on_next_line(compose_with("notify:\n  true"))]
+        #[case::double_quoted_key(compose_with("\"notify\": false"))]
+        #[case::single_quoted_key(compose_with("'notify': false"))]
+        #[case::space_before_colon(compose_with("notify : true"))]
         fn base_notify_not_hashed(#[case] base: String) {
-            // Guard: `notify` is UI-only
+            // `notify` is UI-only
             let config = load(&base, None).unwrap();
             assert_eq!(
                 config.source_hash,
                 load(&compose(), None).unwrap().source_hash
             );
+        }
+
+        fn notify_hash(notify: &str) -> u64 {
+            load(&compose_with(notify), None).unwrap().source_hash
+        }
+
+        #[test]
+        fn comment_in_notify_entry_hashed() {
+            let hash = notify_hash;
+            assert_ne!(
+                hash("notify: true\n  # first"),
+                hash("notify: true\n  # second"),
+                "comment edit counts"
+            );
+        }
+
+        #[test]
+        fn notify_value_after_comment_not_hashed() {
+            let hash = notify_hash;
+            assert_eq!(
+                hash("notify:\n# note\n  true"),
+                hash("notify:\n# note\n  false"),
+                "value cut around the comment"
+            );
+        }
+
+        #[rstest]
+        #[case::notify("notify: true\n", true)]
+        #[case::empty_mapping("{}\n", false)]
+        #[case::ignored_docker("docker:\n  env: {X: y}\n", false)]
+        fn nothing_to_merge_keeps_text_parse(#[case] local: &str, #[case] notify: bool) {
+            // #311 kept out: no merge, so no `Value` round trip of the config
+            let base = format!("{HEAD}runner: local\nlocal:\n  env: {{A: 1.10}}\n");
+            let config = load(&base, Some(local)).unwrap();
+            let ExecTarget::Local(runner) = &config.runner else {
+                panic!("local runner expected");
+            };
+            assert_eq!(runner.env["A"], "1.10");
+            assert_eq!(config.notify, notify);
+            assert_eq!(config.source_hash, load(&base, None).unwrap().source_hash);
         }
 
         #[rstest]
