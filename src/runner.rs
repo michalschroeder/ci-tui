@@ -29,7 +29,6 @@
 //! # Key Functions
 //!
 //! - [`run_single_check`]: Execute a single check (for retry operations)
-//! - [`run_fix_command`]: Execute a fix command for a check
 
 use crate::checks::{CheckToRun, Severity};
 use crate::config::{
@@ -1616,55 +1615,13 @@ pub async fn run_single_check_with_executor(
     .await
 }
 
-/// Run a fix command. `service` overrides `docker.service` (compose mode);
-/// target env applies.
-pub async fn run_fix_command(
-    fix_command: &str,
-    project_root: &std::path::Path,
-    service: Option<&str>,
-    target: &ExecTarget,
-    max_output_lines: usize,
-) -> CheckResult {
-    run_fix_command_with_executor(
-        fix_command,
-        project_root,
-        service,
-        target,
-        &RealCommandExecutor,
-        max_output_lines,
-    )
-    .await
-}
-
-/// Run a fix command with a custom executor (test-facing).
-pub async fn run_fix_command_with_executor(
-    fix_command: &str,
-    project_root: &std::path::Path,
-    service: Option<&str>,
-    target: &ExecTarget,
-    executor: &dyn CommandExecutor,
-    max_output_lines: usize,
-) -> CheckResult {
-    execute_command_with_executor(
-        "fix".to_string(),
-        fix_command,
-        project_root,
-        service,
-        target,
-        &HashMap::new(),
-        executor,
-        None,
-        max_output_lines,
-        &OutputSink::none(),
-    )
-    .await
-}
-
 /// Run a check with a custom command, streaming live output to `sink` as
 /// [`RunnerEvent::CheckOutput`] chunks while the command runs.
 ///
 /// Used e.g. when running a check for "all files" by removing the {files}
-/// placeholder from the command. Check service and env apply.
+/// placeholder from the command, or its fix command (TUI `x` / `X`). Check
+/// service, env and timeout apply, as to `--fix`
+/// ([`crate::fix::run_fix_command_with_executor`]).
 pub async fn run_check_with_command_with_executor(
     check: &CheckToRun,
     command: &str,

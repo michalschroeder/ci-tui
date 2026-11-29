@@ -1538,59 +1538,6 @@ mod run_check_with_command_with_executor_tests {
     }
 }
 
-mod run_fix_command_with_executor_tests {
-    use super::*;
-    use ci_tui::runner::run_fix_command_with_executor;
-    use std::path::Path;
-
-    #[tokio::test]
-    async fn check_id_is_literal_fix() {
-        let mut mock = MockCommandExecutor::new();
-        mock.expect_execute().returning(|_, _, _| CommandOutput {
-            success: true,
-            stdout: String::new(),
-            stderr: String::new(),
-        });
-
-        let cfg = super::common::test_docker_target("img:latest");
-        let result = run_fix_command_with_executor(
-            "cargo fmt",
-            Path::new("/app"),
-            None,
-            &cfg,
-            &mock,
-            DEFAULT_MAX_OUTPUT_LINES,
-        )
-        .await;
-        assert_eq!(result.check_id, "fix");
-        assert_eq!(result.status, CheckStatus::Passed);
-    }
-
-    #[tokio::test]
-    async fn image_mode_uses_docker_run() {
-        let mut mock = MockCommandExecutor::new();
-        mock.expect_running_container().never();
-        mock.expect_execute()
-            .withf(|cmd: &str, _, _| cmd.starts_with("docker run") && cmd.contains("cargo fmt"))
-            .returning(|_, _, _| CommandOutput {
-                success: true,
-                stdout: String::new(),
-                stderr: String::new(),
-            });
-
-        let cfg = super::common::test_docker_target("img:latest");
-        let _ = run_fix_command_with_executor(
-            "cargo fmt",
-            Path::new("/app"),
-            None,
-            &cfg,
-            &mock,
-            DEFAULT_MAX_OUTPUT_LINES,
-        )
-        .await;
-    }
-}
-
 mod timeout_tests {
     use super::*;
     use ci_tui::runner::{

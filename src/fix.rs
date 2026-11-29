@@ -7,10 +7,15 @@
 //! # Usage
 //!
 //! Invoked via `--fix` CLI flag. Runs fix commands sequentially and reports
-//! success/failure for each. Once all fixes ran, the checks of passing fixes
-//! are verified by re-running them (unless `--no-verify`): only checks the
-//! run selected (not on-demand / skipped), through [`CheckRunner`] like a
-//! normal run (group order, pre-commands, parallel limits).
+//! success/failure for each. A fix runs like TUI `x`
+//! ([`run_fix_command_with_executor`]): the check's compose `service`, its
+//! `env` over the global one and its `timeout` apply. A failed or timed-out
+//! fix prints its stdout and stderr like a failed `--simple` check
+//! ([`crate::simple::format_failed_check`]); a timeout is a failed fix.
+//! Once all fixes ran, the checks of passing fixes are verified by re-running
+//! them (unless `--no-verify`): only checks the run selected (not on-demand /
+//! skipped), through [`CheckRunner`] like a normal run (group order,
+//! pre-commands, parallel limits).
 //!
 //! # Exit Codes
 //!
@@ -21,15 +26,16 @@
 
 use crate::checks::{keeps, severity_in, CheckToRun, Decision, FilePatternEval, Severity};
 use crate::color::{cprint, cprintln};
-use crate::config::CiConfig;
+use crate::config::{CheckDefinition, CiConfig};
 use crate::git::ChangedFiles;
 use crate::report;
 use crate::runner::{
     CachingExecutor, CheckResult, CheckRunner, CheckStatus, CommandExecutor, ExecTarget,
-    RunnerEvent,
+    OutputSink, RunnerEvent,
 };
 use crate::utils::time;
 use anyhow::Result;
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -201,7 +207,7 @@ fn format_summary(summary: &FixSummary) -> String {
 /// Resolve whether a check's fix command should run and return the resolved command
 fn resolve_check_fix(
     config: &CiConfig,
-    check: &crate::config::CheckDefinition,
+    check: &CheckDefinition,
     changed_files: &ChangedFiles,
 ) -> Option<String> {
     let fix_command = check.fix_command.as_ref()?;
@@ -269,15 +275,16 @@ async fn run_group_fixes(
         let result = run_fix_command_with_executor(
             &resolved_command,
             check_id,
+            check,
             ctx.project_root,
             target,
-            check.service.as_deref(),
             ctx.executor,
+            ctx.config.max_output_lines,
         )
         .await;
 
         summary.fix_count += 1;
-        let success = print_fix_result(check_id, &result);
+        let success = print_fix_result(&result);
         summary.pass_count += usize::from(success);
         summary.fail_count += usize::from(!success);
         summary.has_failures |= !success;
@@ -419,7 +426,7 @@ fn format_verify_result(result: &CheckResult, severity: Severity) -> String {
 /// `files_filter` drops
 fn resolve_matching_files<'a>(
     config: &CiConfig,
-    check: &'a crate::config::CheckDefinition,
+    check: &'a CheckDefinition,
     changed_files: &'a ChangedFiles,
 ) -> Vec<&'a str> {
     let all = || changed_files.files.iter().map(String::as_str);
@@ -433,26 +440,38 @@ fn resolve_matching_files<'a>(
     }
 }
 
-/// Print the result of a fix command execution, returns true if successful
-fn print_fix_result(check_id: &str, result: &Result<u64>) -> bool {
-    cprintln!("{}", format_fix_result(check_id, result));
-    result.is_ok()
+/// Print the result of a fix command execution, returns true if it passed
+fn print_fix_result(result: &CheckResult) -> bool {
+    cprint!("{}", format_fix_result(result));
+    result.status == CheckStatus::Passed
 }
 
-/// Colored status line(s) for a fix result: green check and duration, or
-/// red X plus the error
-fn format_fix_result(check_id: &str, result: &Result<u64>) -> String {
-    match result {
-        Ok(duration_ms) => format!(
-            "  \x1b[32m✓\x1b[0m {} \x1b[90m{}\x1b[0m",
-            check_id,
-            time::format(*duration_ms)
-        ),
-        Err(e) => format!(
-            "  \x1b[31m✗\x1b[0m {} \x1b[90mfailed\x1b[0m\n  \x1b[31mError:\x1b[0m {}",
-            check_id, e
-        ),
+/// Colored lines for a fix result: green `✓` and duration when it passed,
+/// else red `✗` "failed" / "timed out" and duration, then its output in a
+/// red box like a failed `--simple` check
+/// ([`crate::simple::format_failed_check`]: stdout, then stderr in red; a
+/// timeout's reason is its stderr). A failure that printed nothing (or only
+/// whitespace) gets `Fix command '<id>' failed with no output` in the box.
+fn format_fix_result(result: &CheckResult) -> String {
+    let (id, duration) = (&result.check_id, time::format(result.duration_ms));
+    if result.status == CheckStatus::Passed {
+        return format!("  \x1b[32m✓\x1b[0m {id} \x1b[90m{duration}\x1b[0m\n");
     }
+    let outcome = match result.status {
+        CheckStatus::TimedOut => "timed out",
+        _ => "failed",
+    };
+    let blank = |text: &str| text.trim().is_empty();
+    let shown = if blank(&result.output) && blank(&result.error_output) {
+        Cow::Owned(CheckResult {
+            error_output: format!("Fix command '{id}' failed with no output"),
+            ..result.clone()
+        })
+    } else {
+        Cow::Borrowed(result)
+    };
+    let output = crate::simple::format_failed_check(&shown, None, Severity::Error);
+    format!("  \x1b[31m✗\x1b[0m {id} \x1b[31m{outcome}\x1b[0m \x1b[90m{duration}\x1b[0m\n{output}")
 }
 
 /// Resolve {files} placeholder in fix command
@@ -473,59 +492,36 @@ pub fn resolve_fix_command(command: &str, files: &[&str]) -> String {
     crate::utils::shell::expand_files(command, files)
 }
 
-/// Select the error message for a failed Docker command.
-///
-/// Precedence: non-empty stderr > non-empty stdout > formatted fallback with exit code.
-fn select_fix_error_message(
-    stderr: &str,
-    stdout: &str,
-    check_id: &str,
-    exit_code: Option<i32>,
-) -> String {
-    if !stderr.is_empty() {
-        stderr.to_string()
-    } else if !stdout.is_empty() {
-        stdout.to_string()
-    } else {
-        format!(
-            "Fix command '{}' failed with exit code {:?}",
-            check_id, exit_code
-        )
-    }
-}
-
-/// Execute a fix command via the injected executor (test-facing).
-///
-/// Returns `Ok(duration_ms)` on success, or `Err(anyhow::Error)` with a message
-/// selected by [`select_fix_error_message`]. Exit code is `None` at this boundary —
-/// `CommandOutput` only carries a boolean success flag.
+/// Run fix `command` of the check `check_id` (`check`) via `executor`
+/// (test-facing), the way TUI `x` runs one
+/// ([`crate::runner::run_check_with_command_with_executor`]): the check's
+/// compose `service`, its `env` over the global env (check wins) and its
+/// `timeout` (the top-level default when it sets none) apply. Output is not
+/// streamed; the result keeps the last `max_output_lines` lines of stdout and
+/// of stderr. On expiry the fix is killed and the result is
+/// [`CheckStatus::TimedOut`] with the reason as its stderr.
 pub async fn run_fix_command_with_executor(
     command: &str,
     check_id: &str,
+    check: &CheckDefinition,
     project_root: &Path,
     target: &ExecTarget,
-    check_service: Option<&str>,
-    executor: &dyn crate::runner::CommandExecutor,
-) -> Result<u64> {
-    let start = Instant::now();
-
-    let full_cmd =
-        target.build_command(check_service, target.env(), command, project_root, executor);
-    let output = crate::runner::execute_built(
-        executor,
-        &full_cmd,
+    executor: &dyn CommandExecutor,
+    max_output_lines: usize,
+) -> CheckResult {
+    crate::runner::execute_command_with_executor(
+        check_id.to_string(),
+        command,
         project_root,
-        &crate::runner::OutputSink::none(),
+        check.service.as_deref(),
+        target,
+        &check.env,
+        executor,
+        check.timeout,
+        max_output_lines,
+        &OutputSink::none(),
     )
-    .await;
-    let duration_ms = start.elapsed().as_millis() as u64;
-
-    if !output.success {
-        let error_msg = select_fix_error_message(&output.stderr, &output.stdout, check_id, None);
-        anyhow::bail!("{}", error_msg);
-    }
-
-    Ok(duration_ms)
+    .await
 }
 
 #[cfg(test)]
@@ -538,15 +534,91 @@ mod tests {
     use indexmap::IndexMap;
     use std::collections::HashMap;
 
+    /// Fix result of `fmt` with `status`, `stdout` / `stderr`, run 1.5s
+    fn fix_result(status: CheckStatus, stdout: &str, stderr: &str) -> CheckResult {
+        CheckResult {
+            status,
+            output: stdout.into(),
+            error_output: stderr.into(),
+            duration_ms: 1500,
+            ..CheckResult::pending("fmt")
+        }
+    }
+
+    /// [`format_fix_result`] without colour
+    fn plain_fix_result(result: &CheckResult) -> String {
+        let text = format_fix_result(result);
+        crate::color::paint(&text, false).into_owned()
+    }
+
     #[test]
     fn test_fix_result_has_ansi_only_with_color() {
-        for result in [Ok(1500), Err(anyhow::anyhow!("boom"))] {
-            let line = format_fix_result("fmt", &result);
+        let passed = fix_result(CheckStatus::Passed, "", "");
+        let failed = fix_result(CheckStatus::Failed, "", "boom");
+        for result in [passed, failed] {
+            let line = format_fix_result(&result);
             assert!(crate::color::paint(&line, true).contains("\x1b["));
             let plain = crate::color::paint(&line, false);
             assert!(!plain.contains("\x1b["), "got: {plain:?}");
             assert!(plain.contains("fmt"));
         }
+    }
+
+    /// guard: a passing fix prints only its `✓` line, whatever its output
+    #[test]
+    fn test_passed_fix_result_is_one_line() {
+        let passed = fix_result(CheckStatus::Passed, "formatted 3 files", "note");
+        assert_eq!(plain_fix_result(&passed), "  ✓ fmt 1.5s\n");
+    }
+
+    /// #315: a failed fix prints the `--simple` failed-check layout: status
+    /// line, then a box with its stdout lines, then its stderr lines (red)
+    #[rstest::rstest]
+    #[case::stdout_only("diff in a.rs\ndiff in b.rs", "", "  diff in a.rs\n  diff in b.rs\n")]
+    #[case::stderr_only("", "error: bad syntax", "  error: bad syntax\n")]
+    #[case::both("diff in a.rs", "error: bad syntax", "  diff in a.rs\n  error: bad syntax\n")]
+    fn test_failed_fix_result_shows_both_streams(
+        #[case] stdout: &str,
+        #[case] stderr: &str,
+        #[case] body: &str,
+    ) {
+        let failed = fix_result(CheckStatus::Failed, stdout, stderr);
+        assert_eq!(
+            plain_fix_result(&failed),
+            format!("  ✗ fmt failed 1.5s\n┌─ fmt ─┐\n{body}└───────┘\n")
+        );
+        let line = format_fix_result(&failed);
+        assert!(line.starts_with("  \x1b[31m✗"), "red glyph: {line:?}");
+        if !stderr.is_empty() {
+            assert!(line.contains("\x1b[31merror: bad syntax"), "{line:?}");
+        }
+    }
+
+    /// #315: a failure without any output (or only whitespace) says so,
+    /// without an exit code
+    #[rstest::rstest]
+    #[case::empty("", "")]
+    #[case::whitespace("\n", " \n")]
+    fn test_failed_fix_result_without_output(#[case] stdout: &str, #[case] stderr: &str) {
+        let text = plain_fix_result(&fix_result(CheckStatus::Failed, stdout, stderr));
+        assert!(
+            text.contains("\n  Fix command 'fmt' failed with no output\n"),
+            "{text}"
+        );
+        assert!(!text.contains("None"), "{text}");
+        assert!(!text.contains("exit code"), "{text}");
+    }
+
+    /// #317: a timed-out fix reads `timed out`, the reason in its box, and
+    /// is a failed fix
+    #[test]
+    fn test_timed_out_fix_result() {
+        let timed_out = fix_result(CheckStatus::TimedOut, "", "timed out after 2s");
+        assert_eq!(
+            plain_fix_result(&timed_out),
+            "  ✗ fmt timed out 1.5s\n┌─ fmt ─┐\n  timed out after 2s\n└───────┘\n"
+        );
+        assert!(!print_fix_result(&timed_out));
     }
 
     #[test]
@@ -730,34 +802,6 @@ mod tests {
         }
     }
 
-    mod select_fix_error_message {
-        use super::*;
-
-        #[test]
-        fn stderr_preferred_over_stdout() {
-            let msg = select_fix_error_message("bad things", "also things", "fmt", Some(1));
-            assert_eq!(msg, "bad things");
-        }
-
-        #[test]
-        fn stdout_used_when_stderr_empty() {
-            let msg = select_fix_error_message("", "stdout-only", "fmt", Some(1));
-            assert_eq!(msg, "stdout-only");
-        }
-
-        #[test]
-        fn fallback_when_both_streams_empty() {
-            let msg = select_fix_error_message("", "", "clippy", Some(42));
-            assert_eq!(msg, "Fix command 'clippy' failed with exit code Some(42)");
-        }
-
-        #[test]
-        fn fallback_uses_none_when_exit_code_missing() {
-            let msg = select_fix_error_message("", "", "test", None);
-            assert_eq!(msg, "Fix command 'test' failed with exit code None");
-        }
-    }
-
     mod resolve_matching_files_tests {
         use super::*;
 
@@ -903,46 +947,18 @@ mod tests {
         }
     }
 
-    mod env_tests {
-        use super::*;
-        use crate::runner::{CommandOutput, MockCommandExecutor};
-
-        #[tokio::test]
-        async fn fix_command_includes_global_env() {
-            let mut docker = cfg_with_pattern("rust", r"\.rs$").docker().unwrap().clone();
-            docker.env.insert("APP_ENV".into(), "ci".into());
-            let target = ExecTarget::Docker(docker);
-            let mut mock = MockCommandExecutor::new();
-            mock.expect_running_container()
-                .returning(|_, _, _| Some("cid".into()));
-            mock.expect_execute()
-                .withf(|cmd, _, _| cmd.contains("-e 'APP_ENV=ci'"))
-                .times(1)
-                .returning(|_, _, _| CommandOutput {
-                    success: true,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                });
-            let res =
-                run_fix_command_with_executor("fmt", "fmt", Path::new("."), &target, None, &mock)
-                    .await;
-            assert!(res.is_ok());
-        }
-    }
-
     mod print_fix_result_tests {
         use super::*;
 
         #[test]
-        fn returns_true_on_ok() {
-            let ok: anyhow::Result<u64> = Ok(1234);
-            assert!(print_fix_result("fmt", &ok));
+        fn returns_true_on_passed() {
+            assert!(print_fix_result(&fix_result(CheckStatus::Passed, "", "")));
         }
 
         #[test]
-        fn returns_false_on_err() {
-            let err: anyhow::Result<u64> = Err(anyhow::anyhow!("boom"));
-            assert!(!print_fix_result("fmt", &err));
+        fn returns_false_on_failed() {
+            let failed = fix_result(CheckStatus::Failed, "", "boom");
+            assert!(!print_fix_result(&failed));
         }
     }
 }

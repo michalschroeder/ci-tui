@@ -388,12 +388,14 @@ checks:
 **`env`** (optional)
 - Additional environment variables for this check (string values: quote `"8080"`, `"true"`, `""`)
 - Merged over `docker.env` / `local.env` (the check's value wins per key)
+- Also set for the check's `fix_command` (`--fix`, `x` / `X` in the TUI)
 - Keys: see [Environment Variable Keys](#environment-variable-keys)
 
 **`timeout`** (optional)
 - Max runtime as `<n>s`, `<n>m` or `<n>h` (e.g. `30s`, `10m`, `1h`); must be > 0
 - On expiry the check process is killed and reported as **timed out** (counts as a failure)
 - Falls back to the top-level `timeout:`; if neither is set the check runs unbounded
+- Also bounds the check's `fix_command` (`--fix`, `x` / `X` in the TUI): a fix that runs out of time is a failed fix, cleaned up like a check (see below, including the `docker exec` limitation: the fix may keep editing files inside the container)
 - The command's whole local process tree is killed (it runs in its own process group), and a `docker compose run` / `docker run` container (started with a unique `--name ci-tui-<token>-<n>`, `<token>` random per ci-tui process) gets `docker kill`. The same cleanup applies to cancel (`s`), quit, Ctrl-C and rerun
 - Limitation: with `docker exec` (container already running) only the local client is killed; the command keeps running inside the container until it exits
 
@@ -767,8 +769,9 @@ ci-tui --config ci-tui.yaml --fix
 ```
 
 Runs `fix_command` entries, verifying each fix:
-- Executes auto-fixers (formatters, auto-fixable linters)
+- Executes auto-fixers (formatters, auto-fixable linters), with the check's `service`, `env` and `timeout` (as `x` / `X` in the TUI)
 - Skips checks without fix_command
+- A fix that fails prints `✗ <id> failed <duration>` and then its stdout and stderr in the box of a failed `--simple` check (`Fix command '<id>' failed with no output` when it printed nothing); one that runs out of `timeout` prints `✗ <id> timed out <duration>` with `timed out after <d>` and is a failed fix. In the TUI, `X` shows the last 5 lines of each stream of a failed or timed-out fix
 - Useful before committing to auto-format code
 - Once all fixes ran, re-runs the checks whose fix passed (so a later fix cannot undo an earlier verification) and prints `verified` or `still failing` with the check's output. Only checks the run would select are re-run; on-demand / skipped ones print `not verified`. Re-runs go like a normal run: group order, `pre_commands` once per group, `parallel` / `max_parallel`; a failing pre-command acts per its `on_failure` and the re-runs it kept from running count as failed
 - Summary lists fixes and verifications; exit `1` if a fix or a verification failed, else `0`

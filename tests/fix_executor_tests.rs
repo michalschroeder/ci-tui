@@ -1,75 +1,62 @@
-//! Executor-backed tests for fix.rs — exercises run_fix_command_with_executor
-//! error-message branches that were unreachable without an injected executor.
+//! Executor-backed tests for fix.rs: `run_fix_command_with_executor` (the
+//! result keeps both streams, image mode) and `run_with_executor` (summary
+//! counts, verification, the check's service / env / timeout).
 
 mod common;
 
-use ci_tui::fix::run_fix_command_with_executor;
-use ci_tui::runner::{CommandOutput, MockCommandExecutor};
+use ci_tui::checks::{determine_checks, CheckFiles, CheckToRun};
+use ci_tui::fix::{run_fix_command_with_executor, run_with_executor, FixSummary};
+use ci_tui::git::ChangedFiles;
+use ci_tui::runner::{
+    CheckResult, CheckStatus, CommandOutput, ExecTarget, MockCommandExecutor, RealCommandExecutor,
+};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// `cargo fmt` fix of a check `fmt` without env or timeout, in plain-image
+/// mode via `mock`
+async fn image_fix(mock: &MockCommandExecutor) -> CheckResult {
+    let cfg = common::test_docker_target("img:latest");
+    let check = common::configs::CheckBuilder::new("Format", "cargo fmt --check").build();
+    let root = Path::new("/app");
+    run_fix_command_with_executor("cargo fmt", "fmt", &check, root, &cfg, mock, 100).await
+}
 
 #[tokio::test]
-async fn returns_ok_on_success() {
+async fn passing_fix_is_passed() {
     let mut mock = MockCommandExecutor::new();
     mock.expect_execute().returning(|_, _, _| CommandOutput {
         success: true,
         stdout: String::new(),
         stderr: String::new(),
     });
-    let cfg = common::test_docker_target("img:latest");
-    let result =
-        run_fix_command_with_executor("cargo fmt", "fmt", Path::new("/app"), &cfg, None, &mock)
-            .await;
-    assert!(result.is_ok());
+    let result = image_fix(&mock).await;
+    assert_eq!(result.status, CheckStatus::Passed);
+    assert_eq!(result.check_id, "fmt");
 }
 
+/// #315: a failed fix keeps its stdout and its stderr, whichever is empty
+#[rstest::rstest]
+#[case::both("stdout-noise", "stderr-too")]
+#[case::stdout_only("stdout-only", "")]
+#[case::stderr_only("", "stderr-only")]
+#[case::neither("", "")]
 #[tokio::test]
-async fn reports_stderr_when_present() {
+async fn failed_fix_keeps_stdout_and_stderr(
+    #[case] stdout: &'static str,
+    #[case] stderr: &'static str,
+) {
     let mut mock = MockCommandExecutor::new();
-    mock.expect_execute().returning(|_, _, _| CommandOutput {
+    mock.expect_execute().returning(move |_, _, _| CommandOutput {
         success: false,
-        stdout: "stdout-noise".into(),
-        stderr: "stderr-wins".into(),
+        stdout: stdout.into(),
+        stderr: stderr.into(),
     });
-    let cfg = common::test_docker_target("img:latest");
-    let err =
-        run_fix_command_with_executor("cargo fmt", "fmt", Path::new("/app"), &cfg, None, &mock)
-            .await
-            .unwrap_err();
-    assert!(err.to_string().contains("stderr-wins"));
-}
-
-#[tokio::test]
-async fn falls_back_to_stdout_when_stderr_empty() {
-    let mut mock = MockCommandExecutor::new();
-    mock.expect_execute().returning(|_, _, _| CommandOutput {
-        success: false,
-        stdout: "stdout-only".into(),
-        stderr: String::new(),
-    });
-    let cfg = common::test_docker_target("img:latest");
-    let err =
-        run_fix_command_with_executor("cargo fmt", "fmt", Path::new("/app"), &cfg, None, &mock)
-            .await
-            .unwrap_err();
-    assert!(err.to_string().contains("stdout-only"));
-}
-
-#[tokio::test]
-async fn falls_back_to_formatted_message_when_both_empty() {
-    let mut mock = MockCommandExecutor::new();
-    mock.expect_execute().returning(|_, _, _| CommandOutput {
-        success: false,
-        stdout: String::new(),
-        stderr: String::new(),
-    });
-    let cfg = common::test_docker_target("img:latest");
-    let err =
-        run_fix_command_with_executor("cargo fmt", "fmt", Path::new("/app"), &cfg, None, &mock)
-            .await
-            .unwrap_err();
-    let msg = err.to_string();
-    assert!(msg.contains("Fix command 'fmt' failed"));
-    assert!(msg.contains("exit code"));
+    let result = image_fix(&mock).await;
+    assert_eq!(result.status, CheckStatus::Failed);
+    assert_eq!(result.output, stdout);
+    assert_eq!(result.error_output, stderr);
 }
 
 #[tokio::test]
@@ -83,16 +70,8 @@ async fn image_mode_uses_docker_run() {
             stdout: String::new(),
             stderr: String::new(),
         });
-    let cfg = common::test_docker_target("img:latest");
-    run_fix_command_with_executor("cargo fmt", "fmt", Path::new("/app"), &cfg, None, &mock)
-        .await
-        .unwrap();
+    assert_eq!(image_fix(&mock).await.status, CheckStatus::Passed);
 }
-
-use ci_tui::checks::{determine_checks, CheckFiles, CheckToRun};
-use ci_tui::fix::{run_with_executor, FixSummary};
-use ci_tui::git::ChangedFiles;
-use std::sync::{Arc, Mutex};
 
 fn rust_fmt_with_fix_config() -> ci_tui::config::CiConfig {
     common::configs::ConfigBuilder::new()
@@ -562,4 +541,74 @@ async fn fix_of_stopped_check_service_uses_compose_run_of_that_service() {
         )
     })
     .await;
+}
+
+/// #317: `--fix` runs a fix with the check's `env` over the global env
+/// (the check's value wins on a key both set), as TUI `x` does
+#[tokio::test]
+async fn fix_gets_global_and_check_env() {
+    let mut config = rust_fmt_with_fix_config();
+    let ExecTarget::Docker(docker) = &mut config.runner else {
+        panic!("compose config expected");
+    };
+    docker.env.insert("APP_ENV".into(), "ci".into());
+    docker.env.insert("LEVEL".into(), "global".into());
+    let env = &mut config.checks["lint"].checks["fmt"].env;
+    env.insert("FMT_MODE".into(), "fix".into());
+    env.insert("LEVEL".into(), "check".into());
+    let commands = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&commands);
+    let mut mock = MockCommandExecutor::new();
+    mock.expect_running_container()
+        .returning(|_, _, _| Some(common::RUNNING_ID.into()));
+    mock.expect_execute().returning(move |cmd, _, _| {
+        seen.lock().unwrap().push(cmd.to_string());
+        CommandOutput {
+            success: true,
+            stdout: String::new(),
+            stderr: String::new(),
+        }
+    });
+
+    let summary = run_with_executor(
+        config,
+        main_rs_changed(),
+        "/app".into(),
+        None,
+        Arc::new(mock),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(summary.pass_count, 1);
+    let commands = commands.lock().unwrap().clone();
+    let [fix] = commands.as_slice() else {
+        panic!("one fix command expected: {commands:?}");
+    };
+    for env in ["-e 'APP_ENV=ci'", "-e 'FMT_MODE=fix'", "-e 'LEVEL=check'"] {
+        assert!(fix.contains(env), "{env} missing: {fix}");
+    }
+    assert!(!fix.contains("LEVEL=global"), "check env wins: {fix}");
+}
+
+/// #317: `--fix` bounds a fix by its check's `timeout`: a hung fix is
+/// killed and counts as a failed fix (exit 1)
+#[tokio::test]
+async fn hung_fix_times_out_as_a_failed_fix() {
+    let mut config = rust_fmt_with_fix_config();
+    config.runner = common::local_sh();
+    let fmt = &mut config.checks["lint"].checks["fmt"];
+    fmt.fix_command = Some("sleep 999".into());
+    fmt.timeout = Some(Duration::from_millis(100));
+
+    let executor = Arc::new(RealCommandExecutor);
+    let run = run_with_executor(config, main_rs_changed(), "/tmp".into(), None, executor);
+    let summary = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .expect("fix bounded by the check's timeout")
+        .unwrap();
+
+    assert_eq!((summary.fix_count, summary.fail_count), (1, 1));
+    assert_eq!(summary.pass_count, 0);
+    assert!(summary.has_failures);
 }
