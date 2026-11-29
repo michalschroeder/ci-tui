@@ -35,7 +35,7 @@ max_parallel: 2
 notify: true
 ```
 
-Any other key, a wrong type or invalid YAML fails startup (exit 2) naming the file; mode rules still apply to the merged config (`docker.service` with `docker.image` is rejected). `docker` keys are ignored when the config has no `docker:` section (e.g. `runner: local`). CLI flags beat both files (`--jobs` replaces `max_parallel`, `--notify` enables `notify`). Overrides count toward the result cache like the config itself (`notify` excepted).
+Any other key, a wrong type or invalid YAML fails startup (exit 2) naming the file; mode rules still apply to the merged config (`docker.service` with `docker.image` is rejected). `docker` keys are ignored when the config has no `docker:` section (e.g. `runner: local`). CLI flags beat both files (`--jobs` replaces `max_parallel`, `--notify` enables `notify`). Overrides count toward the result cache like the config itself (`notify` excepted); a file with nothing else that applies (only `notify`, or `docker` keys without a `docker:` section) leaves the config exactly as `ci-tui.yaml` has it.
 
 ## Top-Level Structure
 

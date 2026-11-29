@@ -789,10 +789,12 @@ mod tests {
             "version: 2\nrunner: local\ngit:\n  base_branch: main\n  fallback_branch: HEAD~1\nfile_patterns: {}\nchecks: {}\nmax_parallel: 3\n",
         )
         .unwrap();
+        config.source_hash = 42;
         Cli::try_parse_checked(args)
             .unwrap()
             .override_config(&mut config);
         assert_eq!(config.max_parallel.map(NonZeroUsize::get), max_parallel);
         assert_eq!(config.notify, notify);
+        assert_eq!(config.source_hash, 42, "flags never touch the cache hash");
     }
 }
