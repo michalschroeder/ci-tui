@@ -126,7 +126,7 @@ fn different_matched_files_rerun() {
 
 #[rstest::rstest]
 #[case::setting("max_output_lines: 500\n", 2)]
-#[case::comment_only("# edited\n", 1)]
+#[case::comment_counts_too("# edited\n", 2)]
 #[case::ui_only_notify("notify: true\n", 1)]
 fn config_change_reruns_unless_irrelevant(#[case] added: &str, #[case] lint_runs: usize) {
     let tmp = project(CONFIG, true);

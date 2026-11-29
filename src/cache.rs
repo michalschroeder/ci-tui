@@ -7,11 +7,12 @@
 //! tests, the `file_pattern` matches `files_filter` dropped, so editing
 //! only a fixture re-runs its tests, and the deleted paths either trigger
 //! matches, so deleting a file re-runs its checks) + hash of the config
-//! content (minus the UI-only `notify` key). Every file is read under the
-//! execution root, where all paths resolve: git lists changed files relative
-//! to it, `--files` are rewritten relative to it, test discovery finds tests
-//! there. A deletion git listed ([`ChangedFiles::deleted`]) keys as a
-//! deletion marker while it stays absent. Checks without concrete
+//! text as written and its local overrides (minus the UI-only `notify`).
+//! Every file is read under the execution root, where all paths resolve:
+//! git lists changed files relative to it, `--files` are rewritten relative
+//! to it, test discovery finds tests there. A deletion git listed
+//! ([`ChangedFiles::deleted`]) keys as a deletion marker while it stays
+//! absent. Checks without concrete
 //! files (always-run, run-all, on-demand, skipped; so a check only
 //! deletions triggered) or with another missing / unreadable file (e.g. a
 //! container-only path given to `--files`) get no key and are never cached.
