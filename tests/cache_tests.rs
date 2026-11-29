@@ -70,7 +70,7 @@ const ENV_CONFIG: &str = r#"version: 2
 runner: local
 local:
   shell: sh
-  env: {A: 1.10}
+  env: {A: '1.10'}
 git:
   base_branch: main
   fallback_branch: HEAD~1
@@ -172,7 +172,7 @@ fn local_override_change_reruns_unless_irrelevant(#[case] local: &str, #[case] l
 }
 
 /// Guard, #312 repro: `1.10` → `1.1` once hashed alike, so the stale pass
-/// was served
+/// was served (values are quoted since #338; the text edit still counts)
 #[test]
 fn scalar_text_edit_reruns() {
     let tmp = project(ENV_CONFIG, true);
@@ -180,7 +180,7 @@ fn scalar_text_edit_reruns() {
     write(
         tmp.path(),
         "ci-tui.yaml",
-        &ENV_CONFIG.replace("A: 1.10", "A: 1.1"),
+        &ENV_CONFIG.replace("A: '1.10'", "A: '1.1'"),
     );
     assert_code(&simple_run(tmp.path(), &[]), exit::CHECKS_FAILED);
 }
