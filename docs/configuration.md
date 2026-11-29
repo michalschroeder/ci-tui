@@ -35,7 +35,7 @@ max_parallel: 2
 notify: true
 ```
 
-Any other key, a wrong type or invalid YAML fails startup (exit 2) naming the file; mode rules still apply to the merged config (`docker.service` with `docker.image` is rejected). `docker` keys are ignored when the config has no `docker:` section (e.g. `runner: local`). CLI flags beat both files (`--jobs` replaces `max_parallel`, `--notify` enables `notify`). Overrides count toward the result cache like the config itself (`notify` excepted); a file with nothing else that applies (only `notify`, or `docker` keys without a `docker:` section) leaves the config exactly as `ci-tui.yaml` has it. Either way, values keep their spelling as written in each file (`1.10` stays `1.10`): the overrides are applied onto the config, only the mode rules are checked on the merged YAML. `docker` keys apply only with `runner: docker` and `local.env` only with `runner: local`, as the sections they adjust.
+Any other key, a wrong type (an unquoted `8080` / `true` env value or `service` too: [quote them](#top-level-structure)) or invalid YAML fails startup (exit 2) naming the file; mode rules still apply to the merged config (`docker.service` with `docker.image` is rejected). `docker` keys are ignored when the config has no `docker:` section (e.g. `runner: local`). CLI flags beat both files (`--jobs` replaces `max_parallel`, `--notify` enables `notify`). Overrides count toward the result cache like the config itself (`notify` excepted); a file with nothing else that applies (only `notify`, or `docker` keys without a `docker:` section) leaves the config exactly as `ci-tui.yaml` has it. Either way, values keep their spelling as written in each file (`1.10` stays `1.10`): the overrides are applied onto the config, only the mode rules are checked on the merged YAML. `docker` keys apply only with `runner: docker` and `local.env` only with `runner: local`, as the sections they adjust.
 
 ## Top-Level Structure
 
@@ -62,6 +62,14 @@ checks: {}
 # Optional: TUI bell + desktop notification when a run finishes (default false)
 # notify: true
 ```
+
+**Quote anything that looks like a number, bool or null.** Every text field (names, commands, patterns, branches, services, paths, and each `env` value) takes only a YAML string, in `ci-tui.yaml` and `ci-tui.local.yaml` alike. Unquoted `8080`, `true`, `1.10` or `~` are a number, a bool or null to YAML, not text: write `PORT: "8080"`, `DEBUG: "true"`, `VERSION: "1.10"`, and `""` for an empty value. Quote look-alikes too (`"010"`, `"0o17"`, `"1e400"`, `"yes"`, `"on"`): YAML versions disagree on them (an editor checking against the [JSON Schema](#editor-autocomplete-json-schema) may read `010` / `1e400` as a number or `yes` / `on` as a bool and flag them). ci-tui itself loads `010`, `1e400`, `yes` and `on` unquoted as their text, and values with an explicit standard tag (`!!binary ...`, `!!timestamp ...`) as the text after the tag; a custom tag (`!foo x`) fails. An unquoted number, bool or null fails startup and `ci-tui validate` (exit 2) naming the key and line:
+
+```
+local.env.PORT: expected a string, found integer `8080`: quote the value as written at line 3 column 21
+```
+
+Optional fields (`fix_command`, `color`, a check's `service`) still take a null (`~`, empty, `!!null ""`) as unset; `"null"` / `"~"` quoted are text.
 
 ## Runner Mode
 
@@ -157,7 +165,7 @@ docker:
 - Shell inside the container that runs each command (`<shell> -c '<cmd>'`)
 
 **`env`** (optional)
-- Key-value pairs of environment variables
+- Key-value pairs of environment variables; values are strings: quote numbers, bools and empty values (`"8080"`, `"true"`, `"1.10"`, `""`)
 - Passed to all `docker exec` / `docker compose run` / `docker run` commands
 - Individual checks can add additional env vars
 - Keys: see [Environment Variable Keys](#environment-variable-keys)
@@ -378,7 +386,7 @@ checks:
 - For informational or flaky checks (mutation tests, audits)
 
 **`env`** (optional)
-- Additional environment variables for this check
+- Additional environment variables for this check (string values: quote `"8080"`, `"true"`, `""`)
 - Merged over `docker.env` / `local.env` (the check's value wins per key)
 - Keys: see [Environment Variable Keys](#environment-variable-keys)
 
@@ -694,7 +702,7 @@ checks:
 - When `true`, `service` is ignored
 
 **`env`** (optional)
-- Additional environment variables
+- Additional environment variables (string values: quote `"8080"`, `"true"`, `""`)
 - Merged over `docker.env` / `local.env` (the pre-command's value wins per key)
 - Not applied with `host: true`: such a pre-command gets neither its own `env` nor the global one (until #314)
 - Keys: see [Environment Variable Keys](#environment-variable-keys)
@@ -953,7 +961,7 @@ See `docs/examples/php-symfony.yaml` for a complete working configuration demons
 CI-TUI validates configuration at load time using strict schema:
 - Unknown fields are rejected (prevents typos)
 - Required fields are enforced
-- Type checking for all values
+- Type checking for all values: text fields and `env` values take only YAML strings, so an unquoted number, bool or null there is an error asking to quote it (see [Top-Level Structure](#top-level-structure))
 - Duplicate keys in any mapping (a check id twice in one group, a group, a `file_patterns` key, an `env` var) are rejected naming the file, the key and the line where that mapping starts, in `ci-tui.yaml` and `ci-tui.local.yaml` alike (exit 2)
 
 **Example validation errors:**
