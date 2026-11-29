@@ -122,6 +122,13 @@ impl ConfigBuilder {
         self
     }
 
+    /// Add a `docker.env` entry
+    #[allow(dead_code)]
+    pub fn with_docker_env(mut self, key: &str, value: &str) -> Self {
+        self.docker_env.insert(key.to_string(), value.to_string());
+        self
+    }
+
     /// Set git branch configuration
     pub fn with_git_branches(mut self, base: &str, fallback: &str) -> Self {
         self.git_base = base.to_string();
@@ -256,6 +263,16 @@ impl ConfigBuilder {
     pub fn with_pre_command_service(mut self, group_id: &str, service: &str) -> Self {
         let pre = self.checks[group_id].pre_commands.last_mut();
         pre.expect("group has a pre-command").service = Some(service.to_string());
+        self
+    }
+
+    /// Add an `env` entry to the last pre-command added to `group_id`
+    /// (panics if it has none)
+    #[allow(dead_code)]
+    pub fn with_pre_command_env(mut self, group_id: &str, key: &str, value: &str) -> Self {
+        let pre = self.checks[group_id].pre_commands.last_mut();
+        let pre = pre.expect("group has a pre-command");
+        pre.env.insert(key.to_string(), value.to_string());
         self
     }
 

@@ -56,8 +56,10 @@ const LOCK_FILE: &str = "results.lock";
 /// Version of how keys are computed and of what a pass means, mixed into
 /// every key. Bump when how commands are built or run changes: a pass an
 /// older build recorded may not hold for this one, so its entries must stop
-/// matching (1: env keys like `A.B` reach commands, #318; before, unversioned)
-const KEY_VERSION: u32 = 1;
+/// matching (1: env keys like `A.B` reach commands, #318; 2: `host: true`
+/// pre-commands get their env, ignored under `runner: local`, #314; before,
+/// unversioned)
+const KEY_VERSION: u32 = 2;
 
 /// Result cache key of a check ([`CheckToRun::cache_key`]), with what it
 /// takes to recompute it when the run finishes
@@ -677,6 +679,25 @@ checks:
             (&input, input_hash(&input, false).unwrap()).hash(&mut unversioned);
         }
         let stored = HashMap::from([("lint", unversioned.finish())]);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+
+        assert!(!cache_at(path).is_fresh(&lint));
+    }
+
+    /// A pass keyed with version 1 (host pre-commands ran without env, its
+    /// group's setup skipped while every check is cached) must not count
+    #[test]
+    fn pass_keyed_with_version_1_is_not_served() {
+        let dir = root();
+        let path = dir.path().join("git/ci-tui/results.json");
+        let lint = keyed("lint", "lint a.rs", dir.path());
+        let mut v1 = DefaultHasher::new();
+        (1u32, lint.id(), &lint.resolved_command, 1u64).hash(&mut v1);
+        for input in inputs(&lint, &[], dir.path()) {
+            (&input, input_hash(&input, false).unwrap()).hash(&mut v1);
+        }
+        let stored = HashMap::from([("lint", v1.finish())]);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
 

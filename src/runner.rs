@@ -1290,10 +1290,14 @@ impl CheckRunner {
     async fn run_pre_command(&self, pre_cmd: &PreCommand) -> (bool, String, u64) {
         let start = std::time::Instant::now();
 
-        let cmd = if pre_cmd.host {
-            BuiltCommand::plain(pre_cmd.command.clone())
-        } else {
-            self.build_pre_command_cmd(pre_cmd)
+        let cmd = match self.target() {
+            // Docker mode only: `runner: local` already runs every command on
+            // the host, so there `host` changes nothing
+            ExecTarget::Docker(_) if pre_cmd.host => {
+                let env = merged_env(self.target(), &pre_cmd.env);
+                BuiltCommand::plain(build_host_command(&env, &pre_cmd.command))
+            }
+            _ => self.build_pre_command_cmd(pre_cmd),
         };
 
         let output = execute_with_timeout(
@@ -1322,7 +1326,8 @@ impl CheckRunner {
         (output.success, combined, duration_ms)
     }
 
-    /// Shell command for a non-host pre-command, in its `service` (compose
+    /// Shell command for a pre-command run by the target (docker mode: one
+    /// without `host`; local mode: every one), in its `service` (compose
     /// mode; rejected at load in local / plain-image mode).
     fn build_pre_command_cmd(&self, pre_cmd: &PreCommand) -> BuiltCommand {
         let env = merged_env(self.target(), &pre_cmd.env);
@@ -1725,6 +1730,27 @@ fn build_local_command(
     format!("{}{} -c {}", prefix, local.shell, single_quote(command))
 }
 
+/// Host command of a docker-mode `host: true` pre-command: `exec env --
+/// 'K=V' ... "$(command -v sh)" -c '<cmd>'` (see [`env_assignments`]), so
+/// every command of `a && b` sees `env`. `--` ends `env`'s options, so a key
+/// starting with `-` is an assignment. The inner `sh` is resolved by the
+/// executor's shell with ci-tui's `PATH`, before `env` applies one from
+/// `docker.env` (a container `PATH` would hide the host's `sh`). `exec`
+/// replaces that shell, so no process left running has the values in its
+/// arguments. No env: `command` as written (the executor runs it with `sh
+/// -c`).
+fn build_host_command(env: &HashMap<String, String>, command: &str) -> String {
+    if env.is_empty() {
+        return command.to_string();
+    }
+    let assignments: Vec<String> = env_assignments(env).collect();
+    format!(
+        r#"exec env -- {} "$(command -v sh)" -c {}"#,
+        assignments.join(" "),
+        single_quote(command)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1762,6 +1788,78 @@ mod tests {
         let env = HashMap::from([("-A".to_string(), "x".to_string())]);
         let cmd = build_local_command(&local, &env, "ls");
         assert_eq!(cmd, "env -- '-A=x' bash -c 'ls'");
+    }
+
+    #[test]
+    fn test_build_host_command_no_env_is_raw() {
+        let cmd = build_host_command(&HashMap::new(), "echo a && echo b");
+        assert_eq!(cmd, "echo a && echo b");
+    }
+
+    #[test]
+    fn test_build_host_command_wraps_whole_command() {
+        let env = HashMap::from([("APP_ENV".to_string(), "it's".to_string())]);
+        let cmd = build_host_command(&env, "echo 'a' && echo b");
+        assert_eq!(
+            cmd,
+            r#"exec env -- 'APP_ENV=it'\''s' "$(command -v sh)" -c 'echo '\''a'\'' && echo b'"#
+        );
+    }
+
+    #[test]
+    fn test_build_host_command_dash_key_after_double_dash() {
+        let env = HashMap::from([("-A".to_string(), "x".to_string())]);
+        let cmd = build_host_command(&env, "ls");
+        assert_eq!(cmd, r#"exec env -- '-A=x' "$(command -v sh)" -c 'ls'"#);
+    }
+
+    /// Run through `sh -c` like the executor: both commands of `a && b` see
+    /// the env, not only the first
+    #[test]
+    fn test_build_host_command_env_reaches_every_command() {
+        let env = HashMap::from([("CI_TUI_HOST".to_string(), "v".to_string())]);
+        let both = r#"printf %s "$CI_TUI_HOST" && printf %s "$CI_TUI_HOST""#;
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(build_host_command(&env, both))
+            .env_remove("CI_TUI_HOST")
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "vv");
+    }
+
+    /// `sh -c` of the host command, as the executor runs it: (success, stdout)
+    fn run_host_command(env: &[(&str, &str)], script: &str) -> (bool, String) {
+        let env = env.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(build_host_command(&env.collect(), script))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        (out.status.success(), stdout)
+    }
+
+    /// A container-only `PATH` in `docker.env` still starts the host `sh`
+    /// (found with ci-tui's `PATH`), and the script sees the configured one
+    #[test]
+    fn test_build_host_command_path_from_env_still_finds_sh() {
+        let path = "/nonexistent-ci-tui/bin";
+        let (success, stdout) = run_host_command(&[("PATH", path)], r#"printf %s "$PATH""#);
+        assert!(success, "sh not started: {stdout}");
+        assert_eq!(stdout, path);
+    }
+
+    /// Env values reach the script's env, but neither its own arguments nor
+    /// its parent's (`exec`: the executor's `sh` becomes the script's `sh`)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_build_host_command_values_not_in_process_args() {
+        let script = r#"printf '%s|' "$CI_TUI_SECRET"; tr '\0' ' ' < /proc/$$/cmdline; tr '\0' ' ' < /proc/$PPID/cmdline"#;
+        let (success, stdout) = run_host_command(&[("CI_TUI_SECRET", "s3cr3t")], script);
+        assert!(success, "{stdout}");
+        let args = stdout.strip_prefix("s3cr3t|").expect("value in the env");
+        assert!(!args.contains("s3cr3t"), "value in process args: {args}");
     }
 
     #[test]

@@ -160,9 +160,10 @@ fn write_template(path: &Path, base_branch: &str) -> Result<()> {
 
 /// Validate a config file: parses + compiles patterns via `load_config`.
 /// Errors already name the file (read / parse / invalid) via `load_config`.
-pub fn validate(path: &Path) -> Result<()> {
-    crate::config::load_config(path)?;
-    Ok(())
+/// Returns the config's non-fatal warnings
+/// ([`crate::config::CiConfig::host_pre_command_warnings`]).
+pub fn validate(path: &Path) -> Result<Vec<String>> {
+    Ok(crate::config::load_config(path)?.host_pre_command_warnings())
 }
 
 #[cfg(test)]
