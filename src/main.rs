@@ -133,7 +133,7 @@ fn run_subcommand(command: Command, config: Option<std::path::PathBuf>) -> Resul
             path.display()
         );
     } else {
-        commands::validate(&path)?;
+        print_warnings(&commands::validate(&path)?);
         println!("OK: {} is valid", path.display());
     }
     Ok(())
@@ -212,6 +212,8 @@ async fn run() -> Result<i32> {
 
     // Load configuration (plus `ci-tui.local.yaml` overrides)
     let mut config = config::load_config(&config_path)?;
+    // Config warnings name every group, so they are taken before narrowing
+    let config_warnings = config.host_pre_command_warnings();
 
     // --only / --group: narrow the config so every mode sees the same subset.
     // Unknown ids are a usage error (exit 2), like other bad flag values.
@@ -239,14 +241,15 @@ async fn run() -> Result<i32> {
         ExecTarget::Docker(_) => project_root.clone(),
     };
     let (changed_files, files_warnings) = changed_files(&cli, &config, &cwd, &exec_root)?;
-    // Console modes print `--files` warnings now (a failing Docker preflight
-    // must not hide them), the TUI shows them in-app, first
+    // Console modes print config and `--files` warnings now (a failing
+    // Docker preflight must not hide them), the TUI shows them in-app, first
+    let early_warnings = [config_warnings, files_warnings].concat();
     let mut warnings = match console {
         true => {
-            print_warnings(&files_warnings);
+            print_warnings(&early_warnings);
             Vec::new()
         }
-        false => files_warnings,
+        false => early_warnings,
     };
 
     // Result cache: skips checks unchanged since their last pass (keys read

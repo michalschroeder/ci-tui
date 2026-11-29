@@ -504,7 +504,7 @@
           "default": {}
         },
         "host": {
-          "description": "If true, run command directly on host instead of inside Docker",
+          "description": "If true, run command directly on the host (`sh -c`) instead of inside\nDocker, with `docker.env` and this pre-command's `env`. No effect with\n`runner: local` (load warning)",
           "type": "boolean",
           "default": false
         },
