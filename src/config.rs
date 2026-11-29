@@ -494,8 +494,9 @@ pub fn default_error_regex() -> &'static Regex {
 
 /// Schema description shared by every `timeout:` field.
 const TIMEOUT_DESCRIPTION: &str =
-    "Max runtime: <n>s, <n>m or <n>h (e.g. 30s, 10m); expired commands are killed. \
-     Unset = no limit (top-level `timeout` is the default for checks and pre-commands)";
+    "Max runtime: <n>s, <n>m or <n>h (e.g. 30s, 10m); expired commands are killed. A check's \
+     timeout also bounds its fix_command. Unset = no limit (top-level `timeout` is the \
+     default for checks, their fix commands and pre-commands)";
 
 /// Schema for `timeout:` fields: what [`deserialize_timeout`] accepts
 /// (`<n>s|m|h`, n > 0) or null.
@@ -987,7 +988,7 @@ pub struct CheckDefinition {
     /// yellow, counted apart, and does not fail the run or the exit code
     #[serde(default)]
     pub allow_failure: bool,
-    /// Additional environment variables for this check (merged with global env)
+    /// Additional environment variables for the check and its fix_command (merged with global env)
     #[serde(default, deserialize_with = "deserialize_env")]
     #[schemars(with = "EnvSchema")]
     pub env: std::collections::HashMap<String, String>,

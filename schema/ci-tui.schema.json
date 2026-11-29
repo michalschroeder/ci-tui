@@ -71,7 +71,7 @@
       "$ref": "#/$defs/RunnerMode"
     },
     "timeout": {
-      "description": "Max runtime: <n>s, <n>m or <n>h (e.g. 30s, 10m); expired commands are killed. Unset = no limit (top-level `timeout` is the default for checks and pre-commands)",
+      "description": "Max runtime: <n>s, <n>m or <n>h (e.g. 30s, 10m); expired commands are killed. A check's timeout also bounds its fix_command. Unset = no limit (top-level `timeout` is the default for checks, their fix commands and pre-commands)",
       "type": [
         "string",
         "null"
@@ -128,7 +128,7 @@
           "type": "string"
         },
         "env": {
-          "description": "Additional environment variables for this check (merged with global env)",
+          "description": "Additional environment variables for the check and its fix_command (merged with global env)",
           "$ref": "#/$defs/Env",
           "default": {}
         },
@@ -163,7 +163,7 @@
           "default": null
         },
         "timeout": {
-          "description": "Max runtime: <n>s, <n>m or <n>h (e.g. 30s, 10m); expired commands are killed. Unset = no limit (top-level `timeout` is the default for checks and pre-commands)",
+          "description": "Max runtime: <n>s, <n>m or <n>h (e.g. 30s, 10m); expired commands are killed. A check's timeout also bounds its fix_command. Unset = no limit (top-level `timeout` is the default for checks, their fix commands and pre-commands)",
           "type": [
             "string",
             "null"
@@ -526,7 +526,7 @@
           "default": null
         },
         "timeout": {
-          "description": "Max runtime: <n>s, <n>m or <n>h (e.g. 30s, 10m); expired commands are killed. Unset = no limit (top-level `timeout` is the default for checks and pre-commands)",
+          "description": "Max runtime: <n>s, <n>m or <n>h (e.g. 30s, 10m); expired commands are killed. A check's timeout also bounds its fix_command. Unset = no limit (top-level `timeout` is the default for checks, their fix commands and pre-commands)",
           "type": [
             "string",
             "null"

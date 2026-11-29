@@ -60,8 +60,9 @@ ignore_patterns:
   - '\.md$'
   - '^target/'
 
-# Optional default max runtime for checks / pre-commands (<n>s, <n>m or <n>h).
-# Expired checks are killed and reported as "timed out". Unset = no limit.
+# Optional default max runtime for checks, their fix commands and pre-commands
+# (<n>s, <n>m or <n>h). Expired commands are killed and reported as "timed out".
+# Unset = no limit.
 # timeout: 15m
 
 # Groups run sequentially (YAML order); checks inside a group with

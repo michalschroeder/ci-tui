@@ -11,7 +11,10 @@
 //! ([`run_fix_command_with_executor`]): the check's compose `service`, its
 //! `env` over the global one and its `timeout` apply. A failed or timed-out
 //! fix prints its stdout and stderr like a failed `--simple` check
-//! ([`crate::simple::format_failed_check`]); a timeout is a failed fix.
+//! ([`crate::simple::format_failed_check`]); a timeout is a failed fix. A
+//! fix that times out in a `docker exec` may still be running in its
+//! container, so the run stops there: later fixes are reported not run and
+//! the verification is skipped (exit 1).
 //! Once all fixes ran, the checks of passing fixes are verified by re-running
 //! them (unless `--no-verify`): only checks the run selected (not on-demand /
 //! skipped), through [`CheckRunner`] like a normal run (group order,
@@ -30,8 +33,8 @@ use crate::config::{CheckDefinition, CiConfig};
 use crate::git::ChangedFiles;
 use crate::report;
 use crate::runner::{
-    CachingExecutor, CheckResult, CheckRunner, CheckStatus, CommandExecutor, ExecTarget,
-    OutputSink, RunnerEvent,
+    is_truncation_marker, CachingExecutor, CheckResult, CheckRunner, CheckStatus, CommandExecutor,
+    ExecTarget, OutputSink, RunnerEvent,
 };
 use crate::utils::time;
 use anyhow::Result;
@@ -58,6 +61,11 @@ pub struct FixSummary {
     pub verify_warning_count: usize,
     /// Passed fixes not verified: check not selected, or on-demand
     pub unverified_count: usize,
+    /// Fix that timed out in a `docker exec` and may still be running in
+    /// its container: the fixes after it and the verification were skipped
+    pub stopped_by: Option<String>,
+    /// Fixes not run because of [`Self::stopped_by`]
+    pub not_run_count: usize,
     /// A fix, a verification (not of an `allow_failure` check) or a
     /// verification pre-command failed
     pub has_failures: bool,
@@ -93,7 +101,6 @@ pub async fn run_with_executor(
     };
     let mut summary = FixSummary {
         fix_checks: count_fix_checks(&config),
-        verify: verify.is_some(),
         ..FixSummary::default()
     };
 
@@ -101,6 +108,9 @@ pub async fn run_with_executor(
     for (group_name, group_config) in config.groups() {
         run_group_fixes(&ctx, group_name, group_config, &mut summary, &mut fixed).await;
     }
+    // A fix still running in its container could undo a verification
+    let verify = verify.filter(|_| summary.stopped_by.is_none());
+    summary.verify = verify.is_some();
     if let Some(selected) = verify {
         let runner = CheckRunner::with_executor(config, &project_root, executor);
         verify_fixes(&runner, &selected, &fixed, &mut summary).await;
@@ -186,9 +196,13 @@ fn format_summary(summary: &FixSummary) -> String {
             verified += &format!(", {}", report::warning_count(summary.verify_warning_count));
         }
     }
+    let not_run = match summary.not_run_count {
+        0 => String::new(),
+        n => format!(", {n} not run"),
+    };
     if summary.has_failures {
         format!(
-            "\x1b[31m✗ {}/{} fixes passed, {} failed{verified} in {elapsed}\x1b[0m",
+            "\x1b[31m✗ {}/{} fixes passed, {} failed{not_run}{verified} in {elapsed}\x1b[0m",
             summary.pass_count, summary.fix_count, summary.fail_count,
         )
     } else if summary.verify_warning_count > 0 {
@@ -267,6 +281,12 @@ async fn run_group_fixes(
             group_has_fixes = true;
         }
 
+        if let Some(running) = &summary.stopped_by {
+            cprintln!("{}", format_not_run(check_id, running));
+            summary.not_run_count += 1;
+            continue;
+        }
+
         cprintln!(
             "  \x1b[33m●\x1b[0m {} \x1b[90m(running fix...)\x1b[0m",
             check_id
@@ -290,6 +310,14 @@ async fn run_group_fixes(
         summary.has_failures |= !success;
         if success {
             fixed.push(check_id.clone());
+        }
+        // Killing a `docker exec` client leaves the fixer running
+        let service = check.service.as_deref();
+        if result.status == CheckStatus::TimedOut
+            && target.runs_in_exec(service, ctx.project_root, ctx.executor)
+        {
+            cprintln!("{}", format_still_running(check_id));
+            summary.stopped_by = Some(check_id.clone());
         }
     }
 
@@ -392,6 +420,24 @@ fn on_verify_event(
     }
 }
 
+/// Warning after `check_id`'s fix timed out in a `docker exec`: only the
+/// local client was killed (see [`crate::runner::execute_built`])
+fn format_still_running(check_id: &str) -> String {
+    format!(
+        "  \x1b[33m⚠ fix of {check_id} may still be running inside its container (docker exec \
+         cannot be stopped): remaining fixes and verification skipped\x1b[0m"
+    )
+}
+
+/// Line for a fix not run because the timed-out fix of `running` may still
+/// be running
+fn format_not_run(check_id: &str, running: &str) -> String {
+    format!(
+        "  \x1b[31m⊘\x1b[0m {check_id} \x1b[31mnot run\x1b[0m \
+         \x1b[90m(fix of {running} may still be running)\x1b[0m"
+    )
+}
+
 /// Line for a passing fix that is not verified, with the `reason`
 fn format_unverified(check_id: &str, reason: &str) -> String {
     format!("  \x1b[90m○ {check_id} not verified ({reason})\x1b[0m")
@@ -461,8 +507,7 @@ fn format_fix_result(result: &CheckResult) -> String {
         CheckStatus::TimedOut => "timed out",
         _ => "failed",
     };
-    let blank = |text: &str| text.trim().is_empty();
-    let shown = if blank(&result.output) && blank(&result.error_output) {
+    let shown = if blank_output(&result.output) && blank_output(&result.error_output) {
         Cow::Owned(CheckResult {
             error_output: format!("Fix command '{id}' failed with no output"),
             ..result.clone()
@@ -472,6 +517,17 @@ fn format_fix_result(result: &CheckResult) -> String {
     };
     let output = crate::simple::format_failed_check(&shown, None, Severity::Error);
     format!("  \x1b[31m✗\x1b[0m {id} \x1b[31m{outcome}\x1b[0m \x1b[90m{duration}\x1b[0m\n{output}")
+}
+
+/// Nothing in `text` but whitespace and the runner's truncation marker
+fn blank_output(text: &str) -> bool {
+    text.lines().all(blank_line)
+}
+
+/// Whitespace, or the runner's `… N lines truncated` marker (dropped lines,
+/// not output)
+fn blank_line(line: &str) -> bool {
+    line.trim().is_empty() || is_truncation_marker(line)
 }
 
 /// Resolve {files} placeholder in fix command
@@ -611,6 +667,36 @@ mod tests {
         );
         assert!(!text.contains("None"), "{text}");
         assert!(!text.contains("exit code"), "{text}");
+    }
+
+    /// #379: the runner's `… N lines truncated` marker is not output:
+    /// whitespace capped to its last line still gets the no-output note
+    #[test]
+    fn test_failed_fix_result_blank_after_output_cap() {
+        let stdout = crate::runner::truncate_output("  \n \n".to_string(), 1);
+        let text = plain_fix_result(&fix_result(CheckStatus::Failed, &stdout, ""));
+        assert!(
+            text.contains("\n  Fix command 'fmt' failed with no output\n"),
+            "{text}"
+        );
+    }
+
+    /// #379: fixes skipped after a fix stuck in `docker exec` are counted
+    #[test]
+    fn test_summary_line_counts_fixes_not_run() {
+        let summary = FixSummary {
+            fix_count: 2,
+            pass_count: 1,
+            fail_count: 1,
+            not_run_count: 1,
+            has_failures: true,
+            ..FixSummary::default()
+        };
+        let line = format_summary(&summary);
+        assert_eq!(
+            crate::color::paint(&line, false),
+            "✗ 1/2 fixes passed, 1 failed, 1 not run in 0s"
+        );
     }
 
     /// #317: a timed-out fix reads `timed out`, the reason in its box, and

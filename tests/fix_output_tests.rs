@@ -52,14 +52,16 @@ fn failed_fix_prints_stdout_then_stderr_with_the_check_env() {
 
 #[test]
 fn hung_fix_times_out_by_the_top_level_timeout() {
-    let text = failed_fix_stdout("'sleep 30'", "timeout: 1s\n");
+    let fix = "'echo fixing; echo stuck >&2; sleep 30'";
+    let text = failed_fix_stdout(fix, "timeout: 1s\n");
 
     assert!(
         text.lines().any(|l| l.starts_with("  ✗ c timed out ")),
         "{text}"
     );
+    // #379: what it printed before the timeout is kept, the reason last
     assert!(
-        text.contains("┌─ c ─┐\n  timed out after 1s\n└─────┘\n"),
+        text.contains("┌─ c ─┐\n  fixing\n  stuck\n  timed out after 1s\n└─────┘\n"),
         "{text}"
     );
 }

@@ -22,7 +22,7 @@ use super::app::{App, PreCommandState, PreCommandStatus, SelectableItem, StatusK
 use crate::checks::{CheckFiles, Severity};
 use crate::cli::VERSION_INFO;
 use crate::report::deleted_suffix;
-use crate::runner::{CheckResult, CheckStatus};
+use crate::runner::{is_truncation_marker, CheckResult, CheckStatus};
 use crate::utils::time;
 use ansi_to_tui::IntoText;
 use ratatui::{
@@ -1891,11 +1891,13 @@ fn fix_all_results_text(app: &App) -> String {
 
 /// Append the last [`FIX_ERROR_PREVIEW_LINES`] lines of `text` to `out`,
 /// indented 2 and starting with the SGR sequence `style` (`""` = plain),
-/// after a dim `…` line when earlier lines were left out
+/// after a dim `…` line when earlier lines were left out, here or by the
+/// runner's output cap (its `… N lines truncated` first line is not output)
 fn push_fix_preview(out: &mut String, text: &str, style: &str) {
-    let lines: Vec<&str> = text.lines().collect();
+    let capped = text.lines().next().is_some_and(is_truncation_marker);
+    let lines: Vec<&str> = text.lines().skip(usize::from(capped)).collect();
     let skipped = lines.len().saturating_sub(FIX_ERROR_PREVIEW_LINES);
-    if skipped > 0 {
+    if capped || skipped > 0 {
         out.push_str("  \x1b[90m…\x1b[0m\n");
     }
     for line in &lines[skipped..] {
@@ -3742,6 +3744,22 @@ mod tests {
             std::iter::once("  …".to_string()).chain(last).collect()
         };
         assert_eq!(preview, [tail("out"), tail("err")].concat());
+    }
+
+    /// #379: the runner's cap marker (`… N lines truncated`) is not a
+    /// preview line: one dim `…`, then the lines it kept
+    #[test]
+    fn test_fix_all_preview_of_capped_output_has_one_ellipsis() {
+        let stderr = crate::runner::truncate_output(numbered("err", 6), 4);
+        let failed = fix_result_of("fmt", CheckStatus::Failed, "", &stderr);
+        let text = fix_all_text(vec![failed.clone()]);
+        let preview: Vec<&str> = text.lines().skip(3).collect();
+        assert_eq!(preview, ["  …", "  err3", "  err4", "  err5", "  err6"]);
+
+        let mut app = make_test_app();
+        app.fix.all_results = vec![failed];
+        let raw = fix_all_results_text(&app);
+        assert!(raw.contains("  \x1b[90m…\x1b[0m\n"), "{raw:?}");
     }
 
     /// #315: exactly [`FIX_ERROR_PREVIEW_LINES`] lines are all shown, no `…`

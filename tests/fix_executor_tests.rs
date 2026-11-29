@@ -8,7 +8,8 @@ use ci_tui::checks::{determine_checks, CheckFiles, CheckToRun};
 use ci_tui::fix::{run_fix_command_with_executor, run_with_executor, FixSummary};
 use ci_tui::git::ChangedFiles;
 use ci_tui::runner::{
-    CheckResult, CheckStatus, CommandOutput, ExecTarget, MockCommandExecutor, RealCommandExecutor,
+    CheckResult, CheckStatus, CommandExecutor, CommandOutput, ExecTarget, MockCommandExecutor,
+    OutputSink, RealCommandExecutor,
 };
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -612,4 +613,97 @@ async fn hung_fix_times_out_as_a_failed_fix() {
     assert_eq!((summary.fix_count, summary.fail_count), (1, 1));
     assert_eq!(summary.pass_count, 0);
     assert!(summary.has_failures);
+}
+
+/// Fixes `lint.fmt`, `lint.clippy` (timeout 100 ms) and `analysis.stan`
+/// running `fixes` in that order; their checks run `true`
+fn three_fixes(fixes: [&str; 3]) -> ci_tui::config::CiConfig {
+    fn fix(command: &str) -> ci_tui::config::CheckDefinition {
+        let check = common::configs::CheckBuilder::new("Fix", "true");
+        check.with_fix_command(command).build()
+    }
+    let mut config = common::configs::ConfigBuilder::new()
+        .with_check("lint", "fmt", fix(fixes[0]))
+        .with_check("lint", "clippy", fix(fixes[1]))
+        .with_check("analysis", "stan", fix(fixes[2]))
+        .build();
+    config.checks["lint"].checks["clippy"].timeout = Some(Duration::from_millis(100));
+    config
+}
+
+/// Compose executor: every service has a running container (`docker exec`);
+/// a command containing `hang` never finishes, the others pass. Records the
+/// commands run.
+#[derive(Default)]
+struct ExecExecutor {
+    executed: Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl CommandExecutor for ExecExecutor {
+    async fn execute(&self, command: &str, _: &Path, _: &OutputSink) -> CommandOutput {
+        self.executed.lock().unwrap().push(command.to_string());
+        if command.contains("hang") {
+            std::future::pending::<()>().await;
+        }
+        CommandOutput {
+            success: true,
+            stdout: String::new(),
+            stderr: String::new(),
+        }
+    }
+
+    fn running_container(&self, _: &str, _: &str, _: &Path) -> Option<String> {
+        Some(common::RUNNING_ID.into())
+    }
+
+    fn kill_container(&self, _: &str) {}
+}
+
+/// #379: a fix that times out in a `docker exec` may still be editing
+/// files: the fixes after it (later groups too) and the verification are
+/// skipped, and the run fails
+#[tokio::test]
+async fn exec_fix_timeout_stops_later_fixes_and_verification() {
+    let config = three_fixes(["cargo fmt", "hang", "phpcbf"]);
+    let checks = selected(&config);
+    let executor = Arc::new(ExecExecutor::default());
+
+    let summary = run_with_executor(
+        config,
+        main_rs_changed(),
+        "/app".into(),
+        Some(checks),
+        executor.clone(),
+    )
+    .await
+    .unwrap();
+
+    let executed = executor.executed.lock().unwrap().clone();
+    let [fmt, hang] = executed.as_slice() else {
+        panic!("only the first two fixes run: {executed:?}");
+    };
+    assert!(fmt.ends_with("'cargo fmt'"), "{fmt}");
+    assert!(hang.ends_with("'hang'"), "{hang}");
+    assert_eq!(summary.stopped_by.as_deref(), Some("clippy"));
+    let counts = (summary.fix_count, summary.pass_count, summary.fail_count);
+    assert_eq!(counts, (2, 1, 1));
+    assert_eq!(summary.not_run_count, 1);
+    assert!(!summary.verify && summary.has_failures);
+}
+
+/// #379 guard: a local fix that times out is killed, so the next fixes run
+#[tokio::test]
+async fn local_fix_timeout_still_runs_later_fixes() {
+    let mut config = three_fixes(["true", "sleep 999", "true"]);
+    config.runner = common::local_sh();
+    let executor = Arc::new(RealCommandExecutor);
+
+    let summary = run_with_executor(config, main_rs_changed(), "/tmp".into(), None, executor)
+        .await
+        .unwrap();
+
+    let counts = (summary.fix_count, summary.pass_count, summary.fail_count);
+    assert_eq!(counts, (3, 2, 1));
+    assert_eq!((summary.stopped_by, summary.not_run_count), (None, 0));
 }
