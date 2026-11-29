@@ -1067,27 +1067,26 @@ impl App {
         self.needs_redraw = true;
     }
 
-    /// Store a finished result. A timeout or cancel result carries no
-    /// output (the command was killed), so a running check's streamed
-    /// output is kept with the result's message appended; a cancel is timed
-    /// from the live start (none if cancelled before it). A group that is
+    /// Store a finished result. A cancel result carries no output (the
+    /// command was killed), so a running check's streamed output is kept
+    /// with the result's message appended; a cancel is timed from the live
+    /// start (none if cancelled before it). A timeout result already holds
+    /// the output streamed until it expired (see
+    /// [`crate::runner::execute_command_with_executor`]). A group that is
     /// now fully passed auto-collapses; the selection stays on its row. A
     /// failure of the selected check arms the jump to its first error line.
     fn insert_result(&mut self, mut result: CheckResult) {
         // Captured before the insert: under the Failed filter a status
         // change adds/removes rows, shifting the selected index
         let selected = self.selected_item().map(|item| ItemKey::of(&item));
-        if result.status == CheckStatus::Cancelled {
+        let cancelled = result.status == CheckStatus::Cancelled;
+        if cancelled {
             self.time_cancel(&mut result);
         }
-        let killed = matches!(
-            result.status,
-            CheckStatus::TimedOut | CheckStatus::Cancelled
-        );
         if let Some(streamed) = self
             .results
             .get(&result.check_id)
-            .filter(|r| killed && r.status == CheckStatus::Running)
+            .filter(|r| cancelled && r.status == CheckStatus::Running)
         {
             result.output = join_output(&streamed.output, &result.output);
             result.error_output = join_output(&streamed.error_output, &result.error_output);
@@ -3686,15 +3685,19 @@ checks:
         app
     }
 
+    /// Runner result of [`make_streamed_app`]'s check timing out: the
+    /// output it streamed, the reason last
     fn timed_out_result() -> CheckResult {
         CheckResult {
             status: CheckStatus::TimedOut,
-            output: String::new(),
-            error_output: "timed out after 1s".to_string(),
+            output: "partial\n".to_string(),
+            error_output: "warn\ntimed out after 1s".to_string(),
             ..CheckResult::pending("php-lint")
         }
     }
 
+    /// #379: the timeout result holds the streamed output, so it is not
+    /// joined to it a second time
     #[test]
     fn test_timeout_keeps_streamed_output() {
         let mut app = make_streamed_app();

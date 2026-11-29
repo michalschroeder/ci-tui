@@ -22,7 +22,7 @@ use super::app::{App, PreCommandState, PreCommandStatus, SelectableItem, StatusK
 use crate::checks::{CheckFiles, Severity};
 use crate::cli::VERSION_INFO;
 use crate::report::deleted_suffix;
-use crate::runner::{CheckResult, CheckStatus};
+use crate::runner::{is_truncation_marker, CheckResult, CheckStatus};
 use crate::utils::time;
 use ansi_to_tui::IntoText;
 use ratatui::{
@@ -55,7 +55,8 @@ const CHECK_NAME_RESERVED_COLS: u16 = 15;
 const CHECK_NAME_MIN_COLS: usize = 20;
 /// Max files listed by name in the collapsed output header; more show a count
 const FILES_INLINE_MAX: usize = 3;
-/// Max stderr lines shown per failed fix in fix-all results
+/// Lines shown per stream (the last ones of stdout, then of stderr) of a
+/// failed or timed-out fix in fix-all results
 const FIX_ERROR_PREVIEW_LINES: usize = 5;
 /// Style patched onto a failed check's error-pattern lines
 const ERROR_LINE_STYLE: Style = Style::new().fg(Color::Red).add_modifier(Modifier::BOLD);
@@ -1348,14 +1349,15 @@ pub(crate) struct OutputCache {
     first_error_scroll: Option<usize>,
 }
 
-/// Count passed/failed among `fix.all_results` in a single pass.
+/// Count passed/failed (a timeout is a failure) among `fix.all_results` in a
+/// single pass.
 fn fix_all_passed_failed(app: &App) -> (usize, usize) {
     app.fix
         .all_results
         .iter()
         .fold((0, 0), |(p, f), r| match r.status {
             CheckStatus::Passed => (p + 1, f),
-            CheckStatus::Failed => (p, f + 1),
+            _ if r.status.is_failure() => (p, f + 1),
             _ => (p, f),
         })
 }
@@ -1848,22 +1850,13 @@ pub(crate) fn confirm_search(app: &mut App) {
     app.needs_redraw = true;
 }
 
-/// Build the fix-all results text
+/// Build the fix-all results text: counts, then a line per fix, a failed or
+/// timed-out one followed by a preview of its stdout, then of its stderr
+/// ([`push_fix_preview`])
 fn fix_all_results_text(app: &App) -> String {
     let mut raw_output = String::with_capacity(512);
 
-    let passed = app
-        .fix
-        .all_results
-        .iter()
-        .filter(|r| r.status == CheckStatus::Passed)
-        .count();
-    let failed = app
-        .fix
-        .all_results
-        .iter()
-        .filter(|r| r.status == CheckStatus::Failed)
-        .count();
+    let (passed, failed) = fix_all_passed_failed(app);
 
     if failed == 0 {
         raw_output.push_str(&format!(
@@ -1887,19 +1880,29 @@ fn fix_all_results_text(app: &App) -> String {
         };
         raw_output.push_str(&format!("{} {}\n", status_icon, result.check_id));
 
-        let show_errors = result.status == CheckStatus::Failed && !result.error_output.is_empty();
-        if show_errors {
-            let error_lines: String = result
-                .error_output
-                .lines()
-                .take(FIX_ERROR_PREVIEW_LINES)
-                .map(|line| format!("  \x1b[31m{}\x1b[0m\n", line))
-                .collect();
-            raw_output.push_str(&error_lines);
+        if result.status.is_failure() {
+            push_fix_preview(&mut raw_output, &result.output, "");
+            push_fix_preview(&mut raw_output, &result.error_output, "\x1b[31m");
         }
     }
 
     raw_output
+}
+
+/// Append the last [`FIX_ERROR_PREVIEW_LINES`] lines of `text` to `out`,
+/// indented 2 and starting with the SGR sequence `style` (`""` = plain),
+/// after a dim `…` line when earlier lines were left out, here or by the
+/// runner's output cap (its `… N lines truncated` first line is not output)
+fn push_fix_preview(out: &mut String, text: &str, style: &str) {
+    let capped = text.lines().next().is_some_and(is_truncation_marker);
+    let lines: Vec<&str> = text.lines().skip(usize::from(capped)).collect();
+    let skipped = lines.len().saturating_sub(FIX_ERROR_PREVIEW_LINES);
+    if capped || skipped > 0 {
+        out.push_str("  \x1b[90m…\x1b[0m\n");
+    }
+    for line in &lines[skipped..] {
+        out.push_str(&format!("  {style}{line}\x1b[0m\n"));
+    }
 }
 
 /// Render fix-all results (completed)
@@ -1932,19 +1935,20 @@ fn render_fix_all_running(app: &App, frame: &mut Frame, area: Rect) {
     frame.render_widget(paragraph, area);
 }
 
-/// Build the single fix result text
+/// Build the single fix result text: outcome, stdout, then a failure's
+/// stderr (a timeout's reason)
 fn fix_result_text(fix_result: &CheckResult) -> String {
     let mut raw_output = String::with_capacity(512);
 
-    let status_line = if fix_result.status == CheckStatus::Passed {
-        "\x1b[32m✓ Fix completed successfully!\x1b[0m\n\n"
-    } else {
-        "\x1b[31m✗ Fix failed\x1b[0m\n\n"
+    let status_line = match fix_result.status {
+        CheckStatus::Passed => "\x1b[32m✓ Fix completed successfully!\x1b[0m\n\n",
+        CheckStatus::TimedOut => "\x1b[31m✗ Fix timed out\x1b[0m\n\n",
+        _ => "\x1b[31m✗ Fix failed\x1b[0m\n\n",
     };
     raw_output.push_str(status_line);
     raw_output.push_str(&fix_result.output);
 
-    if fix_result.status == CheckStatus::Failed && !fix_result.error_output.is_empty() {
+    if fix_result.status.is_failure() && !fix_result.error_output.is_empty() {
         raw_output.push_str("\n\x1b[31m─── STDERR ───\x1b[0m\n");
         raw_output.push_str(fix_result.error_output.trim_end());
     }
@@ -3672,5 +3676,126 @@ mod tests {
         let shown: String = buf.content().iter().map(|c| c.symbol()).collect();
         assert!(shown.contains("x fix") && shown.contains("X FIX ALL(1)"));
         assert!(!shown.contains("quit") && !shown.contains("expand"));
+    }
+
+    /// Fix result of `id` with `status`, `stdout` and `stderr`
+    fn fix_result_of(id: &str, status: CheckStatus, stdout: &str, stderr: &str) -> CheckResult {
+        CheckResult {
+            status,
+            output: stdout.to_string(),
+            error_output: stderr.to_string(),
+            ..CheckResult::pending(id)
+        }
+    }
+
+    /// Fix-all results text (`X`) of `results`, without colour
+    fn fix_all_text(results: Vec<CheckResult>) -> String {
+        let mut app = make_test_app();
+        app.fix.all_results = results;
+        let text = fix_all_results_text(&app);
+        crate::color::paint(&text, false).into_owned()
+    }
+
+    /// `prefix1` to `prefix<n>`, one per line
+    fn numbered(prefix: &str, n: usize) -> String {
+        (1..=n).map(|i| format!("{prefix}{i}\n")).collect()
+    }
+
+    /// #315: `X` previews a failed fix's stdout, then its stderr (red),
+    /// whichever it printed
+    #[rstest::rstest]
+    #[case::stdout_only("diff in a.rs\n", "", "✗ fmt\n  diff in a.rs\n")]
+    #[case::stderr_only("", "error: bad\n", "✗ fmt\n  error: bad\n")]
+    #[case::both(
+        "diff in a.rs\n",
+        "error: bad\n",
+        "✗ fmt\n  diff in a.rs\n  error: bad\n"
+    )]
+    fn test_fix_all_previews_stdout_and_stderr(
+        #[case] stdout: &str,
+        #[case] stderr: &str,
+        #[case] shown: &str,
+    ) {
+        let failed = fix_result_of("fmt", CheckStatus::Failed, stdout, stderr);
+        let text = fix_all_text(vec![failed.clone()]);
+        let header = "● 0/1 fixes completed, 1 failed\n\n";
+        assert_eq!(text, format!("{header}{shown}"));
+
+        let mut app = make_test_app();
+        app.fix.all_results = vec![failed];
+        let raw = fix_all_results_text(&app);
+        if !stderr.is_empty() {
+            assert!(raw.contains("  \x1b[31merror: bad"), "{raw:?}");
+        }
+    }
+
+    /// #315: past [`FIX_ERROR_PREVIEW_LINES`] lines, `X` shows the last ones
+    /// of each stream after a dim `…`
+    #[test]
+    fn test_fix_all_preview_keeps_last_lines_of_each_stream() {
+        let (stdout, stderr) = (numbered("out", 7), numbered("err", 7));
+        let failed = fix_result_of("fmt", CheckStatus::Failed, &stdout, &stderr);
+        let text = fix_all_text(vec![failed]);
+
+        // After the counts, a blank line and `✗ fmt`
+        let preview: Vec<&str> = text.lines().skip(3).collect();
+        let tail = |prefix: &str| -> Vec<String> {
+            let last = (3..=7).map(|i| format!("  {prefix}{i}"));
+            std::iter::once("  …".to_string()).chain(last).collect()
+        };
+        assert_eq!(preview, [tail("out"), tail("err")].concat());
+    }
+
+    /// #379: the runner's cap marker (`… N lines truncated`) is not a
+    /// preview line: one dim `…`, then the lines it kept
+    #[test]
+    fn test_fix_all_preview_of_capped_output_has_one_ellipsis() {
+        let stderr = crate::runner::truncate_output(numbered("err", 6), 4);
+        let failed = fix_result_of("fmt", CheckStatus::Failed, "", &stderr);
+        let text = fix_all_text(vec![failed.clone()]);
+        let preview: Vec<&str> = text.lines().skip(3).collect();
+        assert_eq!(preview, ["  …", "  err3", "  err4", "  err5", "  err6"]);
+
+        let mut app = make_test_app();
+        app.fix.all_results = vec![failed];
+        let raw = fix_all_results_text(&app);
+        assert!(raw.contains("  \x1b[90m…\x1b[0m\n"), "{raw:?}");
+    }
+
+    /// #315: exactly [`FIX_ERROR_PREVIEW_LINES`] lines are all shown, no `…`
+    #[test]
+    fn test_fix_all_preview_of_exactly_the_limit_has_no_ellipsis() {
+        let stdout = numbered("out", FIX_ERROR_PREVIEW_LINES);
+        let failed = fix_result_of("fmt", CheckStatus::Failed, &stdout, "");
+        let text = fix_all_text(vec![failed]);
+        assert!(
+            text.ends_with("✗ fmt\n  out1\n  out2\n  out3\n  out4\n  out5\n"),
+            "{text}"
+        );
+        assert!(!text.contains('…'), "{text}");
+    }
+
+    /// #317: `X` counts a timed-out fix as failed and shows its reason; a
+    /// passed fix shows no output
+    #[test]
+    fn test_fix_all_counts_timed_out_fix_as_failed() {
+        let passed = fix_result_of("lint", CheckStatus::Passed, "formatted\n", "");
+        let timed_out = fix_result_of("fmt", CheckStatus::TimedOut, "", "timed out after 5s");
+        let text = fix_all_text(vec![passed, timed_out]);
+        assert_eq!(
+            text,
+            "● 1/2 fixes completed, 1 failed\n\n✓ lint\n✗ fmt\n  timed out after 5s\n"
+        );
+    }
+
+    /// #317: the `x` view of a timed-out fix says so and shows the reason;
+    /// failed and passed views unchanged
+    #[rstest::rstest]
+    #[case::failed(CheckStatus::Failed, "✗ Fix failed\n\nout\n\n─── STDERR ───\nerr")]
+    #[case::timed_out(CheckStatus::TimedOut, "✗ Fix timed out\n\nout\n\n─── STDERR ───\nerr")]
+    #[case::passed(CheckStatus::Passed, "✓ Fix completed successfully!\n\nout\n")]
+    fn test_fix_result_text_per_outcome(#[case] status: CheckStatus, #[case] expected: &str) {
+        let text = fix_result_text(&fix_result_of("fmt", status, "out\n", "err\n"));
+        assert_eq!(crate::color::paint(&text, false).into_owned(), expected);
     }
 }

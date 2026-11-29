@@ -1605,59 +1605,6 @@ mod run_check_with_command_with_executor_tests {
     }
 }
 
-mod run_fix_command_with_executor_tests {
-    use super::*;
-    use ci_tui::runner::run_fix_command_with_executor;
-    use std::path::Path;
-
-    #[tokio::test]
-    async fn check_id_is_literal_fix() {
-        let mut mock = MockCommandExecutor::new();
-        mock.expect_execute().returning(|_, _, _| CommandOutput {
-            success: true,
-            stdout: String::new(),
-            stderr: String::new(),
-        });
-
-        let cfg = super::common::test_docker_target("img:latest");
-        let result = run_fix_command_with_executor(
-            "cargo fmt",
-            Path::new("/app"),
-            None,
-            &cfg,
-            &mock,
-            DEFAULT_MAX_OUTPUT_LINES,
-        )
-        .await;
-        assert_eq!(result.check_id, "fix");
-        assert_eq!(result.status, CheckStatus::Passed);
-    }
-
-    #[tokio::test]
-    async fn image_mode_uses_docker_run() {
-        let mut mock = MockCommandExecutor::new();
-        mock.expect_running_container().never();
-        mock.expect_execute()
-            .withf(|cmd: &str, _, _| cmd.starts_with("docker run") && cmd.contains("cargo fmt"))
-            .returning(|_, _, _| CommandOutput {
-                success: true,
-                stdout: String::new(),
-                stderr: String::new(),
-            });
-
-        let cfg = super::common::test_docker_target("img:latest");
-        let _ = run_fix_command_with_executor(
-            "cargo fmt",
-            Path::new("/app"),
-            None,
-            &cfg,
-            &mock,
-            DEFAULT_MAX_OUTPUT_LINES,
-        )
-        .await;
-    }
-}
-
 mod timeout_tests {
     use super::*;
     use ci_tui::runner::{
@@ -1696,6 +1643,46 @@ mod timeout_tests {
             "got: {}",
             result.error_output
         );
+    }
+
+    /// #379: a timed-out check keeps what it printed before expiry, the
+    /// reason as the last stderr line
+    #[tokio::test]
+    async fn timed_out_check_keeps_output_streamed_before_expiry() {
+        let command = "echo out; echo err >&2; sleep 30";
+        let mut check = common::make_exec_check("hang", command, None);
+        check.definition.timeout = Some(Duration::from_secs(1));
+        let result = run_single_check_with_executor(
+            &check,
+            Path::new("/tmp"),
+            &local_sh(),
+            &RealCommandExecutor,
+            DEFAULT_MAX_OUTPUT_LINES,
+        )
+        .await;
+
+        assert_eq!(result.status, CheckStatus::TimedOut);
+        assert_eq!(result.output, "out\n");
+        assert_eq!(result.error_output, "err\ntimed out after 1s");
+    }
+
+    /// #379: the timeout reason is added after the output cap, so even a cap
+    /// of 0 lines keeps it
+    #[tokio::test]
+    async fn timeout_reason_survives_a_zero_line_cap() {
+        let mut check = common::make_exec_check("hang", "sleep 30", None);
+        check.definition.timeout = Some(Duration::from_millis(100));
+        let result = run_single_check_with_executor(
+            &check,
+            Path::new("/tmp"),
+            &local_sh(),
+            &RealCommandExecutor,
+            0,
+        )
+        .await;
+
+        assert_eq!(result.status, CheckStatus::TimedOut);
+        assert_eq!(result.error_output, "timed out after 0s");
     }
 
     #[tokio::test]
@@ -2189,16 +2176,21 @@ mod streaming_tests {
         assert_eq!(finished(&events).1.output, expected);
     }
 
+    /// #379: only compose mode's `docker compose` prints Docker warning
+    /// lines; a local command's line like one is its own output, streamed
+    /// and kept (compose: `filters_docker_warnings_in_stderr`)
     #[tokio::test]
-    async fn streamed_stderr_drops_docker_warnings() {
-        let events = run_local(
-            "echo 'WARN: FOO variable is not set. Defaulting to a blank string.' >&2; echo real >&2",
-        )
-        .await;
+    async fn local_stderr_keeps_docker_warning_lines() {
+        let warning = "WARN: FOO variable is not set. Defaulting to a blank string.";
+        let command = format!("echo '{warning}' >&2; echo real >&2; exit 1");
+        let events = run_local(&command).await;
 
+        let expected = format!("{warning}\nreal\n");
         let stderr: String = chunks(&events).iter().map(|(_, e)| e.as_str()).collect();
-        assert_eq!(stderr, "real\n");
-        assert_eq!(finished(&events).1.error_output, "real");
+        assert_eq!(stderr, expected);
+        let result = finished(&events).1;
+        assert_eq!(result.status, CheckStatus::Failed);
+        assert_eq!(result.error_output, expected);
     }
 }
 
