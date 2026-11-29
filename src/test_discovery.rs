@@ -2,30 +2,79 @@
 //!
 //! This module implements test discovery strategies to automatically find which
 //! test files should run when source files are modified. It supports path mapping
-//! (e.g., `src/Foo.php` -> `tests/FooTest.php`) and grep-based content search.
+//! (e.g., `src/Foo.php` -> `tests/FooTest.php`) and regex content search.
 //!
 //! # Strategies
 //!
 //! - **Path Mapping**: Maps source paths to test paths using configurable rules
 //! - **Grep Search**: Searches test directories for files containing references
-//!   to the changed source files — one `grep` per search dir, all patterns
-//!   batched on stdin, bounded by [`GREP_TIMEOUT`]; failures become warnings
+//!   to the changed source files, in-process with the `regex` crate (no `grep`
+//!   process): the pattern is parsed once ([`Template`]), each placeholder
+//!   value is inserted as an escaped literal group, all expanded patterns are
+//!   checked in one walk per search dir, files are streamed in chunks and
+//!   matched per line like `grep -r`, each dir bounded by [`SEARCH_TIMEOUT`];
+//!   failures become warnings. Patterns are validated at config load
+//!   ([`validate_pattern`]).
 //!
 //! # Key Functions
 //!
 //! - [`find_related_tests`]: Main entry point for test discovery
 
 use crate::config::{PathMappingRule, TestDiscoveryStrategy};
+use ignore::WalkBuilder;
+use regex::bytes::{RegexSet, RegexSetBuilder};
+use regex::Regex;
+use regex_syntax::ast::{self, Ast};
+use regex_syntax::hir::translate::TranslatorBuilder;
 use std::collections::HashSet;
-use std::io::{Read, Write};
-use std::path::Path;
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::convert::Infallible;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
-/// Upper bound for one `grep` invocation, so a hung grep (huge tree, stale
-/// network mount) can't stall check selection. Fixed, not configurable.
-pub(crate) const GREP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound for searching one `grep_search` dir, so a huge tree or a stale
+/// network mount can't stall check selection. Fixed, not configurable.
+pub(crate) const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Expanded patterns per [`RegexSet`]: one set for typical changes, while a
+/// large one (rebase) stays under the regex size limit.
+const PATTERNS_PER_SET: usize = 64;
+
+/// How a `grep_search` reads and matches; tests inject small or blocking
+/// values ([`SearchOptions::DEFAULT`] in production).
+#[derive(Clone, Copy)]
+struct SearchOptions {
+    /// Per search dir: discovery stops waiting for its walk after this
+    timeout: Duration,
+    /// Bytes per read; a line longer than this is still matched whole (the
+    /// buffer grows to hold it, up to `line_limit`)
+    chunk_size: usize,
+    /// Longest line held to match it: a file with a longer one (minified,
+    /// binary) is not searched, with a warning, so memory stays bounded
+    line_limit: usize,
+    /// Compiled size limit of each [`RegexSet`]
+    size_limit: usize,
+    /// Opens a regular file for reading
+    open: fn(&Path) -> std::io::Result<Box<dyn Read>>,
+}
+
+impl SearchOptions {
+    const DEFAULT: Self = Self {
+        timeout: SEARCH_TIMEOUT,
+        chunk_size: 64 * 1024,
+        line_limit: 8 << 20,
+        // The regex crate's default
+        size_limit: 10 * (1 << 20),
+        open: open_file,
+    };
+}
+
+fn open_file(path: &Path) -> std::io::Result<Box<dyn Read>> {
+    Ok(Box::new(std::fs::File::open(path)?))
+}
 
 /// Related tests found by [`find_related_tests`], plus non-fatal warnings
 /// (e.g. a `grep_search` that failed or timed out).
@@ -33,103 +82,9 @@ pub(crate) const GREP_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct DiscoveredTests {
     /// Test file paths, deduped and sorted
     pub tests: Vec<String>,
-    /// Human-readable warnings, one per failed grep invocation
+    /// Human-readable warnings: a dropped expanded pattern, a search dir
+    /// with unreadable entries or one that timed out
     pub warnings: Vec<String>,
-}
-
-/// Output of a grep-style process invocation.
-#[derive(Debug, Clone)]
-pub(crate) struct ProcessOutput {
-    /// Exit code; `None` when the process was killed by a signal
-    pub code: Option<i32>,
-    pub stdout: String,
-    pub stderr: String,
-}
-
-/// Abstraction over the grep invocation so tests can inject controlled outputs.
-/// `stdin` is fed to the process (grep reads its patterns from it).
-/// A timeout is reported as an `Err` of kind [`std::io::ErrorKind::TimedOut`].
-#[cfg_attr(any(test, feature = "test"), mockall::automock)]
-pub(crate) trait ProcessRunner: Send + Sync {
-    fn run(&self, dir: &Path, args: &[String], stdin: &str) -> std::io::Result<ProcessOutput>;
-}
-
-/// Production implementation — shells out to `grep`, killed after [`GREP_TIMEOUT`].
-pub(crate) struct RealProcessRunner;
-
-impl ProcessRunner for RealProcessRunner {
-    fn run(&self, dir: &Path, args: &[String], stdin: &str) -> std::io::Result<ProcessOutput> {
-        let mut command = Command::new("grep");
-        crate::utils::own_process_group(&mut command)
-            .args(args)
-            .current_dir(dir);
-        run_with_timeout(command, stdin, GREP_TIMEOUT)
-    }
-}
-
-/// Run `command` with `stdin` as input to completion, capturing stdout/stderr;
-/// kill it and return a `TimedOut` error once `timeout` elapses.
-///
-/// Sync (discovery runs in blocking contexts), no wait-timeout crate: waits
-/// for stdout EOF with `recv_timeout`, which arrives as soon as the child exits.
-pub(crate) fn run_with_timeout(
-    mut command: Command,
-    stdin: &str,
-    timeout: Duration,
-) -> std::io::Result<ProcessOutput> {
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    // Feed stdin on a thread: a large input must not block us before the
-    // timeout is armed. Write errors (EPIPE: child exited without reading
-    // it all) are ignored — the exit status tells the story.
-    if let Some(mut pipe) = child.stdin.take() {
-        let input = stdin.to_owned();
-        std::thread::spawn(move || {
-            let _ = pipe.write_all(input.as_bytes());
-        });
-    }
-    // Drain both pipes on threads so a chatty child never blocks on a full pipe
-    let stdout = drain(child.stdout.take());
-    let stderr = drain(child.stderr.take());
-
-    let stdout = match stdout.recv_timeout(timeout) {
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!(
-                    "timed out after {}",
-                    crate::utils::time::format_from_duration(timeout)
-                ),
-            ));
-        }
-        result => result.unwrap_or_default(),
-    };
-    let status = child.wait()?;
-
-    Ok(ProcessOutput {
-        code: status.code(),
-        stdout,
-        stderr: stderr.recv().unwrap_or_default(),
-    })
-}
-
-/// Read a child pipe to EOF on a background thread (lossy UTF-8); the
-/// contents arrive on the returned channel.
-fn drain(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<String> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
-    });
-    rx
 }
 
 /// Find related test files for a list of source files using provided strategies
@@ -138,20 +93,11 @@ pub fn find_related_tests(
     source_files: &[&str],
     project_root: &Path,
 ) -> DiscoveredTests {
-    find_related_tests_with_runner(strategies, source_files, project_root, &RealProcessRunner)
-}
-
-pub(crate) fn find_related_tests_with_runner(
-    strategies: &[TestDiscoveryStrategy],
-    source_files: &[&str],
-    project_root: &Path,
-    runner: &dyn ProcessRunner,
-) -> DiscoveredTests {
     let mut all_tests: HashSet<String> = HashSet::new();
     let mut warnings = Vec::new();
 
     for strategy in strategies {
-        let found = apply_strategy_with_runner(strategy, source_files, project_root, runner);
+        let found = apply_strategy(strategy, source_files, project_root);
         all_tests.extend(found.tests);
         warnings.extend(found.warnings);
     }
@@ -162,11 +108,10 @@ pub(crate) fn find_related_tests_with_runner(
 }
 
 /// Apply a single discovery strategy to source files
-fn apply_strategy_with_runner(
+fn apply_strategy(
     strategy: &TestDiscoveryStrategy,
     source_files: &[&str],
     project_root: &Path,
-    runner: &dyn ProcessRunner,
 ) -> DiscoveredTests {
     match strategy {
         TestDiscoveryStrategy::PathMapping { rules } => DiscoveredTests {
@@ -179,7 +124,13 @@ fn apply_strategy_with_runner(
         TestDiscoveryStrategy::GrepSearch {
             search_dirs,
             pattern,
-        } => grep_search_with_runner(source_files, search_dirs, pattern, project_root, runner),
+        } => grep_search(
+            source_files,
+            search_dirs,
+            pattern,
+            project_root,
+            &SearchOptions::DEFAULT,
+        ),
     }
 }
 
@@ -230,203 +181,487 @@ fn extract_path_from_pattern(file: &str, pattern: &str) -> Option<String> {
 
 /// Search test files for content matching a pattern with placeholders.
 ///
-/// One `grep -rl -f - .` per existing search dir, the distinct expanded
-/// patterns fed on stdin one per line — command size stays constant however
-/// many files changed, and patterns starting with `-` are never options.
-/// Exit 1 means no match. Exit >= 2 keeps any matches grep printed and adds a
-/// warning. With several patterns, exit >= 2 also triggers a cheap per-pattern
-/// validity check (see [`grep_dir`]) so one invalid pattern doesn't cost the
-/// others their matches. Spawn errors, timeouts and signal kills drop that
-/// dir's results with a warning. Other dirs are unaffected.
-fn grep_search_with_runner(
+/// The pattern is parsed once ([`Template::parse`]) and the distinct
+/// expanded patterns (one per source file) are compiled together
+/// ([`Matcher::new`]). Each search dir is then walked once ([`search_tree`]),
+/// listing the files where any pattern matches some line.
+fn grep_search(
     source_files: &[&str],
     search_dirs: &[String],
     pattern: &str,
     project_root: &Path,
-    runner: &dyn ProcessRunner,
+    options: &SearchOptions,
 ) -> DiscoveredTests {
     let mut found = DiscoveredTests::default();
-
-    let mut seen = HashSet::new();
-    let patterns: Vec<String> = source_files
-        .iter()
-        .map(|f| expand_placeholders(pattern, f))
-        .filter(|p| seen.insert(p.clone()))
-        .collect();
-    if patterns.is_empty() {
-        return found;
-    }
-
-    // Pattern validity doesn't depend on the dir: checked at most once
-    let mut checked = None;
-    for search_dir in search_dirs {
-        let dir_path = project_root.join(search_dir);
-        if !dir_path.exists() {
-            continue;
+    let template = match Template::parse(pattern) {
+        Ok(template) => template,
+        // Only a config built without `load_config` gets here
+        Err(cause) => {
+            let warning = format!("test discovery: invalid pattern `{pattern}`: {cause}");
+            found.warnings.push(warning);
+            return found;
         }
-
-        let run = grep_dir(runner, &dir_path, search_dir, &patterns, &mut checked);
-        found.tests.extend(run.matches);
-        found.warnings.extend(run.warnings);
-    }
-
-    // An invalid pattern is reported by every dir that hit it: keep one
+    };
     let mut seen = HashSet::new();
-    found.warnings.retain(|w| seen.insert(w.clone()));
+    let expanded: Vec<(String, &str)> = source_files
+        .iter()
+        .map(|source| (template.expand(source), *source))
+        .filter(|(expanded, _)| seen.insert(expanded.clone()))
+        .collect();
+    let prefilter = template.chunk_prefilter;
+    let Some(matcher) = Matcher::new(
+        &expanded,
+        prefilter,
+        options.size_limit,
+        &mut found.warnings,
+    ) else {
+        return found;
+    };
+    let matcher = Arc::new(matcher);
+
+    for search_dir in search_dirs {
+        let tree = search_tree(&matcher, project_root.join(search_dir), *options);
+        let prefixed = tree.matches.iter().map(|rel| format!("{search_dir}/{rel}"));
+        found.tests.extend(prefixed);
+        found
+            .warnings
+            .extend(tree.warnings(search_dir, options.timeout));
+    }
     found
 }
 
-/// Batched grep in one search dir. On exit >= 2 with several patterns, each
-/// pattern is validated against `/dev/null` (no tree walk) — exit >= 2 may just
-/// be an unreadable file. All valid: the batched result stands. Otherwise the
-/// batch reruns once with only the valid patterns, plus a warning per invalid one.
-fn grep_dir(
-    runner: &dyn ProcessRunner,
-    dir_path: &Path,
-    search_dir: &str,
-    patterns: &[String],
-    checked: &mut Option<PatternCheck>,
-) -> GrepRun {
-    let batched = run_grep(runner, dir_path, search_dir, patterns);
-    if !batched.exit_error || patterns.len() < 2 {
-        return batched;
-    }
-    let check = checked.get_or_insert_with(|| check_patterns(runner, dir_path, patterns));
-    if check.invalid.is_empty() {
-        return batched;
-    }
-    let mut run = if check.valid.is_empty() {
-        GrepRun::default()
-    } else {
-        run_grep(runner, dir_path, search_dir, &check.valid)
-    };
-    run.warnings.splice(0..0, check.invalid.iter().cloned());
-    run
+/// Check a `grep_search` pattern at config load: its syntax, with each
+/// placeholder where [`Template::parse`] allows one, so a pattern that loads
+/// parses for every file. Not the compiled size, which depends on the values
+/// (a pattern too big for one file is dropped then, [`Matcher::new`]).
+/// Error: the cause.
+pub(crate) fn validate_pattern(pattern: &str) -> Result<(), String> {
+    Template::parse(pattern).map(drop)
 }
 
-/// Patterns split by validity: valid ones, and a warning per invalid one.
-struct PatternCheck {
-    valid: Vec<String>,
-    invalid: Vec<String>,
+/// One-line cause of a regex error: a syntax error renders the pattern with
+/// a caret over several lines, the last one names the problem.
+fn regex_cause(error: &dyn std::fmt::Display) -> String {
+    let message = error.to_string();
+    let last = message.lines().map(str::trim).rfind(|l| !l.is_empty());
+    let last = last.unwrap_or_default();
+    last.strip_prefix("error: ").unwrap_or(last).to_string()
 }
 
-/// Validate each pattern alone with `grep -f - /dev/null`: exit >= 2 means
-/// grep rejected the pattern. A run that can't tell (spawn error, timeout,
-/// signal) counts as valid — the batched run already reported it.
-fn check_patterns(runner: &dyn ProcessRunner, dir: &Path, patterns: &[String]) -> PatternCheck {
-    let args = ["-f", "-", "/dev/null"].map(String::from);
-    let mut check = PatternCheck {
-        valid: Vec::new(),
-        invalid: Vec::new(),
-    };
-    for pattern in patterns {
-        match runner.run(dir, &args, &format!("{pattern}\n")) {
-            Ok(output) if output.code.is_some_and(|c| c >= 2) => check.invalid.push(format!(
-                "test discovery: invalid grep pattern `{pattern}`: {}",
-                exit_cause(output.code, &output.stderr)
-            )),
-            _ => check.valid.push(pattern.clone()),
+/// Capture-name prefix of the empty group standing in for each placeholder
+/// while [`Template::parse`] parses a pattern
+const PROBE_GROUP: &str = "ci_tui_placeholder_";
+
+/// A `grep_search` pattern, split where the placeholder values go.
+struct Template {
+    parts: Vec<Part>,
+    /// Matching a whole chunk can stand in for matching its lines: no
+    /// assertion binds a line differently when it is the whole haystack
+    /// (`\A` / `\z`, `^` / `$` under `(?-m)`, CRLF anchors of `(?R)`). Values
+    /// are escaped literals, they add none.
+    chunk_prefilter: bool,
+}
+
+enum Part {
+    /// Regex text, as written
+    Text(String),
+    /// One of the five placeholder names, filled with a [`literal`]
+    Value(String),
+}
+
+impl Template {
+    /// Parse `pattern` with each placeholder as an empty named group (a
+    /// [`literal`] value is a group too, so this is its syntax with any
+    /// value). A placeholder that parsed as its group is an atom and gets the
+    /// value; one in an `(?x)` comment stays text; one inside `[...]` is an
+    /// error (a value there would be class members). Only the five names are
+    /// placeholders; any other `{...}` is regex syntax. Error: the cause.
+    fn parse(pattern: &str) -> Result<Self, String> {
+        static PLACEHOLDER: OnceLock<Regex> = OnceLock::new();
+        let placeholder = PLACEHOLDER.get_or_init(|| {
+            Regex::new(r"\{(basename|filename|extension|dirname|path)\}").expect("valid regex")
+        });
+        let found: Vec<(regex::Match, &str)> = placeholder
+            .captures_iter(pattern)
+            .filter_map(|c| Some((c.get(0)?, c.get(1)?.as_str())))
+            .collect();
+
+        let mut probe = String::new();
+        let mut probe_at = Vec::new();
+        let mut last = 0;
+        for (i, (whole, _)) in found.iter().enumerate() {
+            probe.push_str(&pattern[last..whole.start()]);
+            probe_at.push(probe.len());
+            probe.push_str(&format!("(?P<{PROBE_GROUP}{i}>)"));
+            last = whole.end();
         }
+        probe.push_str(&pattern[last..]);
+
+        let parsed = ast::parse::Parser::new()
+            .parse_with_comments(&probe)
+            .map_err(|e| regex_cause(&e))?;
+        // Same syntax as `RegexSetBuilder` (bytes: `utf8` off), multi-line
+        let hir = TranslatorBuilder::new()
+            .utf8(false)
+            .multi_line(true)
+            .build()
+            .translate(&probe, &parsed.ast)
+            .map_err(|e| regex_cause(&e))?;
+        let atoms = ast::visit(&parsed.ast, ProbeGroups::default()).unwrap_or_else(|n| match n {});
+        let in_comment = |at: usize| {
+            let mut spans = parsed.comments.iter().map(|c| c.span);
+            spans.any(|s| (s.start.offset..s.end.offset).contains(&at))
+        };
+
+        let mut misplaced = found
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !atoms.contains(i) && !in_comment(probe_at[*i]));
+        if let Some((_, (whole, _))) = misplaced.next() {
+            let written = whole.as_str();
+            return Err(format!("placeholder `{written}` inside a character class"));
+        }
+
+        let mut parts = Vec::new();
+        let mut last = 0;
+        for (i, (whole, name)) in found.iter().enumerate() {
+            parts.push(Part::Text(pattern[last..whole.start()].to_string()));
+            let value = atoms.contains(&i).then(|| Part::Value(name.to_string()));
+            // Not an atom: in a comment, kept as written
+            parts.push(value.unwrap_or_else(|| Part::Text(whole.as_str().to_string())));
+            last = whole.end();
+        }
+        parts.push(Part::Text(pattern[last..].to_string()));
+        let looks = hir.properties().look_set();
+        let chunk_prefilter = !looks.contains_anchor_haystack() && !looks.contains_anchor_crlf();
+        Ok(Self {
+            parts,
+            chunk_prefilter,
+        })
     }
-    check
+
+    /// The pattern for `source_file`, each value inserted as a [`literal`]:
+    /// - {basename}  - filename without extension (e.g., "UserService")
+    /// - {filename}  - filename with extension (e.g., "UserService.php")
+    /// - {extension} - file extension only (e.g., "php")
+    /// - {dirname}   - directory path (e.g., "src/Platform/Service")
+    /// - {path}      - full path without extension (e.g., "src/Platform/Service/UserService")
+    fn expand(&self, source_file: &str) -> String {
+        let path = Path::new(source_file);
+        let basename = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let filename = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+        let dirname = path.parent().and_then(|p| p.to_str()).unwrap_or("");
+        let full_path = path.with_extension("");
+        let full_path = full_path.to_str().unwrap_or("");
+
+        let value = |name: &str| match name {
+            "basename" => basename,
+            "filename" => filename,
+            "extension" => extension,
+            "dirname" => dirname,
+            _ => full_path,
+        };
+        self.parts
+            .iter()
+            .map(|part| match part {
+                Part::Text(text) => text.clone(),
+                Part::Value(name) => literal(value(name)),
+            })
+            .collect()
+    }
 }
 
-/// Result of one grep run in a search dir.
+/// Indexes of the placeholder probe groups ([`PROBE_GROUP`]) in an AST
 #[derive(Default)]
-struct GrepRun {
-    /// `search_dir/`-prefixed matches grep printed
-    matches: Vec<String>,
-    warnings: Vec<String>,
-    /// grep ran and exited >= 2 (invalid pattern or unreadable file) — worth
-    /// a pattern check, unlike a spawn error, timeout or signal
-    exit_error: bool,
+struct ProbeGroups(HashSet<usize>);
+
+impl ast::Visitor for ProbeGroups {
+    type Output = HashSet<usize>;
+    type Err = Infallible;
+
+    fn finish(self) -> Result<HashSet<usize>, Infallible> {
+        Ok(self.0)
+    }
+
+    fn visit_pre(&mut self, ast: &Ast) -> Result<(), Infallible> {
+        let name = match ast {
+            Ast::Group(group) => match &group.kind {
+                ast::GroupKind::CaptureName { name, .. } => name.name.as_str(),
+                _ => return Ok(()),
+            },
+            _ => return Ok(()),
+        };
+        let index = name.strip_prefix(PROBE_GROUP);
+        self.0.extend(index.and_then(|i| i.parse::<usize>().ok()));
+        Ok(())
+    }
 }
 
-/// Run `grep -rl -f - .` in `dir_path` with `patterns` on stdin.
-fn run_grep(
-    runner: &dyn ProcessRunner,
-    dir_path: &Path,
-    search_dir: &str,
-    patterns: &[String],
-) -> GrepRun {
-    let args = ["-rl", "-f", "-", "."].map(String::from);
-    // Newline-terminated so an empty pattern still counts (matches every line)
-    let stdin: String = patterns.iter().map(|p| format!("{p}\n")).collect();
+/// `value` as a pattern atom matching it literally: escaped, and grouped so a
+/// following quantifier repeats all of it and an empty value still compiles;
+/// `x` off inside, so its spaces count even under `(?x)`.
+fn literal(value: &str) -> String {
+    format!("(?-x:{})", regex::escape(value))
+}
 
-    let output = match runner.run(dir_path, &args, &stdin) {
-        Ok(output) => output,
-        Err(e) => {
-            return GrepRun {
-                warnings: vec![grep_warning(search_dir, e)],
-                ..GrepRun::default()
+/// The expanded patterns of one `grep_search`, compiled into sets.
+struct Matcher {
+    sets: Vec<RegexSet>,
+    /// Check a whole chunk before its lines ([`Template::chunk_prefilter`]):
+    /// most chunks of a file match no pattern at all
+    prefilter: bool,
+}
+
+impl Matcher {
+    /// Sets of the `expanded` patterns (with their source file). A set that
+    /// fails to build (size limit) is rebuilt one pattern at a time; a
+    /// pattern that fails alone is dropped with a warning. None when none is
+    /// left.
+    fn new(
+        expanded: &[(String, &str)],
+        prefilter: bool,
+        size_limit: usize,
+        warnings: &mut Vec<String>,
+    ) -> Option<Self> {
+        let mut sets = Vec::new();
+        for chunk in expanded.chunks(PATTERNS_PER_SET) {
+            let patterns = chunk.iter().map(|(expanded, _)| expanded);
+            match build_set(patterns, size_limit) {
+                Ok(set) => sets.push(set),
+                Err(_) => sets.extend(build_each(chunk, size_limit, warnings)),
             }
         }
-    };
-    let (warnings, exit_error) = match output.code {
-        Some(0 | 1) => (Vec::new(), false),
-        code => (
-            vec![grep_warning(search_dir, exit_cause(code, &output.stderr))],
-            code.is_some(),
-        ),
-    };
-    let matches = output
-        .stdout
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|line| format!("{search_dir}/{}", line.strip_prefix("./").unwrap_or(line)))
-        .collect();
-    GrepRun {
-        matches,
-        warnings,
-        exit_error,
+        (!sets.is_empty()).then_some(Self { sets, prefilter })
+    }
+
+    fn is_match(&self, haystack: &[u8]) -> bool {
+        self.sets.iter().any(|set| set.is_match(haystack))
+    }
+
+    /// Some line of `text` (whole lines, the last one maybe unterminated)
+    /// matches, like grep: no text has no lines, each line is the haystack.
+    fn matches_lines(&self, text: &[u8]) -> bool {
+        if text.is_empty() || (self.prefilter && !self.is_match(text)) {
+            return false;
+        }
+        let body = text.strip_suffix(b"\n").unwrap_or(text);
+        body.split(|&b| b == b'\n').any(|line| self.is_match(line))
     }
 }
 
-/// Warning for a failed `grep_search` in `search_dir`.
-fn grep_warning(search_dir: &str, cause: impl std::fmt::Display) -> String {
-    format!("test discovery: grep in `{search_dir}` failed: {cause}")
+/// A set per pattern of `chunk` (with its source file); one that fails
+/// alone is dropped with a warning naming it
+fn build_each(
+    chunk: &[(String, &str)],
+    size_limit: usize,
+    warnings: &mut Vec<String>,
+) -> Vec<RegexSet> {
+    let mut sets = Vec::new();
+    for (expanded, source) in chunk {
+        match build_set([expanded], size_limit) {
+            Ok(set) => sets.push(set),
+            Err(e) => warnings.push(format!(
+                "test discovery: pattern for `{source}` dropped: `{expanded}`: {}",
+                regex_cause(&e)
+            )),
+        }
+    }
+    sets
 }
 
-/// Cause for an unexpected grep exit: status plus stderr's first line.
-fn exit_cause(code: Option<i32>, stderr: &str) -> String {
-    let status = code.map_or_else(
-        || "killed by signal".to_string(),
-        |c| format!("exit status {c}"),
-    );
-    match stderr.lines().map(str::trim).find(|l| !l.is_empty()) {
-        Some(line) => format!("{status}: {line}"),
-        None => status,
+fn build_set<I, S>(patterns: I, size_limit: usize) -> Result<RegexSet, regex::Error>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    RegexSetBuilder::new(patterns)
+        .multi_line(true)
+        .size_limit(size_limit)
+        .build()
+}
+
+/// Some line read from `reader` matches: read in `chunk_size` pieces, the
+/// complete lines matched as they arrive, a partial last line carried over
+/// (so a line longer than a chunk is matched whole, up to `line_limit`:
+/// past it the file is an error). Stops at the first match, or with no match
+/// before the next read once `stop` is set.
+fn reader_matches(
+    matcher: &Matcher,
+    reader: &mut dyn Read,
+    options: &SearchOptions,
+    stop: &AtomicBool,
+) -> std::io::Result<bool> {
+    let mut chunk = vec![0; options.chunk_size];
+    let mut pending = Vec::new();
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let read = match reader.read(&mut chunk) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            read => read?,
+        };
+        if read == 0 {
+            return Ok(matcher.matches_lines(&pending));
+        }
+        pending.extend_from_slice(&chunk[..read]);
+        // Only the new bytes can hold the last newline
+        let Some(newline) = chunk[..read].iter().rposition(|&b| b == b'\n') else {
+            check_line_length(pending.len(), options.line_limit)?;
+            continue;
+        };
+        let end = pending.len() - read + newline + 1;
+        if matcher.matches_lines(&pending[..end]) {
+            return Ok(true);
+        }
+        pending.drain(..end);
     }
 }
 
-/// Expand placeholders in pattern based on source file path
-///
-/// Available placeholders:
-/// - {basename}  - filename without extension (e.g., "UserService")
-/// - {filename}  - filename with extension (e.g., "UserService.php")
-/// - {extension} - file extension only (e.g., "php")
-/// - {dirname}   - directory path (e.g., "src/Platform/Service")
-/// - {path}      - full path without extension (e.g., "src/Platform/Service/UserService")
-fn expand_placeholders(pattern: &str, source_file: &str) -> String {
-    let path = Path::new(source_file);
+/// A partial line of `len` bytes is within `limit`; else the error
+fn check_line_length(len: usize, limit: usize) -> std::io::Result<()> {
+    const MIB: usize = 1 << 20;
+    if len <= limit {
+        return Ok(());
+    }
+    let limit = match limit % MIB {
+        0 => format!("{} MiB", limit / MIB),
+        _ => format!("{limit} bytes"),
+    };
+    let error = format!("line longer than {limit}, not searched");
+    Err(std::io::Error::other(error))
+}
 
-    let basename = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-    let filename = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-    let dirname = path.parent().and_then(|p| p.to_str()).unwrap_or("");
-    let full_path = path
-        .with_extension("")
-        .to_str()
-        .map(|s| s.to_string())
-        .unwrap_or_default();
+/// What one search dir's walk found.
+#[derive(Default)]
+struct TreeSearch {
+    /// Matching files, paths relative to the search dir
+    matches: Vec<String>,
+    /// Unreadable entries (`path: cause`), or the search dir itself (`cause`)
+    errors: Vec<String>,
+    timed_out: bool,
+}
 
-    pattern
-        .replace("{basename}", basename)
-        .replace("{filename}", filename)
-        .replace("{extension}", extension)
-        .replace("{dirname}", dirname)
-        .replace("{path}", &full_path)
+impl TreeSearch {
+    /// One warning for unreadable entries, one for a timeout
+    fn warnings(&self, search_dir: &str, timeout: Duration) -> Vec<String> {
+        let warn =
+            |cause: String| format!("test discovery: search in `{search_dir}` failed: {cause}");
+        let mut warnings = Vec::new();
+        if let Some(first) = self.errors.first() {
+            let more = match self.errors.len() - 1 {
+                0 => String::new(),
+                n => format!(" (and {n} more)"),
+            };
+            warnings.push(warn(format!("{first}{more}")));
+        }
+        if self.timed_out {
+            let after = crate::utils::time::format_from_duration(timeout);
+            warnings.push(warn(format!("timed out after {after}")));
+        }
+        warnings
+    }
+}
+
+/// A walk's finding, sent from its thread as it happens
+enum Found {
+    Match(String),
+    Error(String),
+}
+
+/// Walk `root` ([`walk`]) on a worker thread, collecting its findings until
+/// it ends or `options.timeout` passes: then the walk is told to stop and
+/// abandoned (a read stuck on a stale mount can't be interrupted), keeping
+/// what it found so far.
+fn search_tree(matcher: &Arc<Matcher>, root: PathBuf, options: SearchOptions) -> TreeSearch {
+    let deadline = Instant::now() + options.timeout;
+    let (tx, rx) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (walk_matcher, walk_stop) = (Arc::clone(matcher), Arc::clone(&stop));
+    std::thread::spawn(move || walk(&walk_matcher, &root, options, &walk_stop, &tx));
+
+    let mut tree = TreeSearch::default();
+    loop {
+        // Checked first: a zero wait still returns a queued finding
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(left) {
+            Ok(Found::Match(path)) => tree.matches.push(path),
+            Ok(Found::Error(error)) => tree.errors.push(error),
+            Err(RecvTimeoutError::Disconnected) => return tree,
+            Err(RecvTimeoutError::Timeout) => break,
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    tree.timed_out = true;
+    tree
+}
+
+/// Walk `root` like `grep -r`: hidden files included, `.gitignore` not
+/// honoured, symlinks below it not followed, only regular files read (a
+/// FIFO would block). A missing `root` finds nothing; one that is not a
+/// directory or can't be read is an error. Sends each match / unreadable
+/// entry; stops once `stop` is set.
+fn walk(
+    matcher: &Matcher,
+    root: &Path,
+    options: SearchOptions,
+    stop: &AtomicBool,
+    tx: &Sender<Found>,
+) {
+    // Here, on the timed thread: even this lookup can hang (stale mount)
+    let root_error = match std::fs::metadata(root) {
+        Ok(meta) if meta.is_dir() => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Ok(_) => Some("not a directory".to_string()),
+        Err(e) => Some(e.to_string()),
+    };
+    if let Some(error) = root_error {
+        let _ = tx.send(Found::Error(error));
+        return;
+    }
+    let walker = WalkBuilder::new(root)
+        .standard_filters(false)
+        .follow_links(false)
+        // Deterministic order: a test can tell which file is reached first
+        .sort_by_file_name(|a, b| a.cmp(b))
+        .build();
+    for entry in walker {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let found = match entry {
+            Ok(entry) if entry.file_type().is_some_and(|t| t.is_file()) => {
+                search_file(matcher, root, entry.path(), &options, stop)
+            }
+            Ok(_) => None,
+            Err(e) => Some(Found::Error(e.to_string())),
+        };
+        if found.is_some_and(|found| tx.send(found).is_err()) {
+            return;
+        }
+    }
+}
+
+/// Match one regular file; its path relative to `root`
+fn search_file(
+    matcher: &Matcher,
+    root: &Path,
+    path: &Path,
+    options: &SearchOptions,
+    stop: &AtomicBool,
+) -> Option<Found> {
+    let rel = path.strip_prefix(root).unwrap_or(path).to_string_lossy();
+    let matched = (options.open)(path)
+        .and_then(|mut reader| reader_matches(matcher, &mut *reader, options, stop));
+    match matched {
+        Ok(true) => Some(Found::Match(rel.into_owned())),
+        Ok(false) => None,
+        Err(e) => Some(Found::Error(format!("{rel}: {e}"))),
+    }
 }
 
 #[cfg(test)]
@@ -469,68 +704,50 @@ mod tests {
     mod test_expand_placeholders {
         use super::*;
 
+        /// `value` (already escaped) as [`Template::expand`] inserts it
+        fn lit(value: &str) -> String {
+            format!("(?-x:{value})")
+        }
+
+        /// Values are regex-escaped and grouped; only the five names are
+        /// placeholders, substituted in one pass (a value is never expanded
+        /// again); one in an `(?x)` comment stays as written
         #[rstest]
-        #[case("{basename}", "src/Service/UserService.php", "UserService")]
-        #[case("{filename}", "src/Service/UserService.php", "UserService.php")]
-        #[case("{extension}", "src/Service/UserService.php", "php")]
-        #[case("{dirname}", "src/Service/UserService.php", "src/Service")]
-        #[case("{path}", "src/Service/UserService.php", "src/Service/UserService")]
-        #[case("{basename}Test", "src/Foo.php", "FooTest")]
+        #[case("{basename}", "src/Service/UserService.php", lit("UserService"))]
+        #[case("{filename}", "src/Service/UserService.php", lit(r"UserService\.php"))]
+        #[case("{extension}", "src/Service/UserService.php", lit("php"))]
+        #[case("{dirname}", "src/Service/UserService.php", lit("src/Service"))]
         #[case(
-            "tests/{dirname}/{basename}Test.php",
-            "src/Service/Foo.php",
-            "tests/src/Service/FooTest.php"
+            "{path}",
+            "src/Service/UserService.php",
+            lit("src/Service/UserService")
         )]
-        fn test_placeholder_expansion(
+        #[case(
+            "tests/{dirname}/{basename}Test",
+            "src/Service/Foo.php",
+            format!("tests/{}/{}Test", lit("src/Service"), lit("Foo"))
+        )]
+        #[case::no_extension("{basename}.{extension}", "Makefile", format!("{}.{}", lit("Makefile"), lit("")))]
+        #[case::hidden_file("{basename}", ".gitignore", lit(r"\.gitignore"))]
+        #[case::root_file("{dirname}/{basename}", "README.md", format!("{}/{}", lit(""), lit("README")))]
+        #[case::bare_filename("{dirname}|{extension}", "Cargo.toml", format!("{}|{}", lit(""), lit("toml")))]
+        #[case::empty_source("<{basename}>", "", format!("<{}>", lit("")))]
+        #[case::brackets("{basename}", "pages/[id].tsx", lit(r"\[id\]"))]
+        #[case::plus_dollar_parens("{path}", "app/(g)/+$id.ts", lit(r"app/\(g\)/\+\$id"))]
+        #[case::value_looks_like_placeholder("{basename}", "src/{path}.php", lit(r"\{path\}"))]
+        #[case::unknown_name_untouched(r"\{name\}{basename}", "src/Foo.php", format!(r"\{{name\}}{}", lit("Foo")))]
+        #[case::comment_placeholder_kept(
+            "(?x) {basename} # see {basename}\n x",
+            "src/Fo\no.php",
+            format!("(?x) {} # see {{basename}}\n x", lit("Fo\no"))
+        )]
+        fn expands_escaped_grouped_values(
             #[case] pattern: &str,
             #[case] source: &str,
-            #[case] expected: &str,
+            #[case] expected: String,
         ) {
-            let result = expand_placeholders(pattern, source);
-            assert_eq!(result, expected);
-        }
-
-        #[test]
-        fn test_expand_placeholders_no_extension() {
-            let result = expand_placeholders("{basename}.{extension}", "Makefile");
-            assert_eq!(result, "Makefile.");
-        }
-
-        #[test]
-        fn test_expand_placeholders_hidden_file() {
-            let result = expand_placeholders("{basename}-{filename}", ".gitignore");
-            assert_eq!(result, ".gitignore-.gitignore");
-        }
-
-        #[test]
-        fn test_expand_placeholders_root_file() {
-            let result = expand_placeholders("{dirname}/{basename}", "README.md");
-            assert_eq!(result, "/README");
-        }
-
-        #[test]
-        fn test_expand_placeholders_all() {
-            let pattern = "{dirname}/{basename}.{extension} - {filename} - {path}";
-            let source = "src/Platform/Service/UserService.php";
-
-            let expanded = expand_placeholders(pattern, source);
-            assert_eq!(
-                expanded,
-                "src/Platform/Service/UserService.php - UserService.php - src/Platform/Service/UserService"
-            );
-        }
-
-        #[test]
-        fn test_empty_source_returns_empty_placeholders() {
-            let result = expand_placeholders("[{basename}][{filename}][{dirname}]", "");
-            assert_eq!(result, "[][][]");
-        }
-
-        #[test]
-        fn test_bare_filename_has_empty_dirname() {
-            // Path::parent for "Cargo.toml" returns Some(""), not None — dirname resolves to "".
-            let result = expand_placeholders("{dirname}|{basename}|{extension}", "Cargo.toml");
-            assert_eq!(result, "|Cargo|toml");
+            let template = Template::parse(pattern).unwrap();
+            assert_eq!(template.expand(source), expected);
         }
     }
 
@@ -685,7 +902,7 @@ mod tests {
                 },
                 TestDiscoveryStrategy::GrepSearch {
                     search_dirs: vec!["tests/Integration".to_string()],
-                    pattern: "CoversClass({basename}::class)".to_string(),
+                    pattern: r"CoversClass\({basename}::class\)".to_string(),
                 },
             ];
 
@@ -713,7 +930,7 @@ mod tests {
                 },
                 TestDiscoveryStrategy::GrepSearch {
                     search_dirs: vec!["tests/Unit".to_string()],
-                    pattern: "CoversClass({basename}::class)".to_string(),
+                    pattern: r"CoversClass\({basename}::class\)".to_string(),
                 },
             ];
 
@@ -774,706 +991,124 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_grep_search_finds_matching_files() {
-        use std::fs;
-        use tempfile::TempDir;
-
-        // Create temp directory structure
-        let temp_dir = TempDir::new().unwrap();
-        let search_dir = temp_dir.path().join("tests/Unit");
-        fs::create_dir_all(&search_dir).unwrap();
-
-        // Create a test file with CoversClass annotation
-        let test_file = search_dir.join("AttachmentTest.php");
-        fs::write(
-            &test_file,
-            r#"<?php
-namespace Tests\Unit;
-
-use PHPUnit\Framework\Attributes\CoversClass;
-use App\Domain\Attachment;
-
-#[CoversClass(Attachment::class)]
-class AttachmentTest extends TestCase
-{
-}
-"#,
-        )
-        .unwrap();
-
-        // Test grep_search
-        let source_file = "src/Domain/Attachment.php";
-        let search_dirs = vec!["tests/Unit".to_string()];
-        let pattern = "CoversClass({basename}::class)";
-
-        let results = grep_search_with_runner(
-            &[source_file],
-            &search_dirs,
-            pattern,
-            temp_dir.path(),
-            &RealProcessRunner,
-        )
-        .tests;
-
-        assert_eq!(results.len(), 1);
-        assert!(results[0].ends_with("AttachmentTest.php"));
-        assert!(results[0].starts_with("tests/Unit"));
-    }
-
-    #[test]
-    fn test_grep_search_no_matches() {
-        use std::fs;
-        use tempfile::TempDir;
-
-        let temp_dir = TempDir::new().unwrap();
-        let search_dir = temp_dir.path().join("tests/Unit");
-        fs::create_dir_all(&search_dir).unwrap();
-
-        // Create a test file WITHOUT the expected annotation
-        let test_file = search_dir.join("OtherTest.php");
-        fs::write(
-            &test_file,
-            r#"<?php
-class OtherTest extends TestCase {}
-"#,
-        )
-        .unwrap();
-
-        let source_file = "src/Domain/Attachment.php";
-        let search_dirs = vec!["tests/Unit".to_string()];
-        let pattern = "CoversClass({basename}::class)";
-
-        let results = grep_search_with_runner(
-            &[source_file],
-            &search_dirs,
-            pattern,
-            temp_dir.path(),
-            &RealProcessRunner,
-        )
-        .tests;
-
-        assert!(results.is_empty());
-    }
-
-    #[test]
-    fn test_grep_search_nested_directory() {
-        use std::fs;
-        use tempfile::TempDir;
-
-        let temp_dir = TempDir::new().unwrap();
-        let nested_dir = temp_dir.path().join("tests/Unit/Domain/Communication");
-        fs::create_dir_all(&nested_dir).unwrap();
-
-        // Create test file in nested directory
-        let test_file = nested_dir.join("AttachmentTest.php");
-        fs::write(
-            &test_file,
-            "#[CoversClass(Attachment::class)]\nclass AttachmentTest {}",
-        )
-        .unwrap();
-
-        let source_file = "src/Domain/Communication/Attachment.php";
-        let search_dirs = vec!["tests/Unit".to_string()];
-        let pattern = "CoversClass({basename}::class)";
-
-        let results = grep_search_with_runner(
-            &[source_file],
-            &search_dirs,
-            pattern,
-            temp_dir.path(),
-            &RealProcessRunner,
-        )
-        .tests;
-
-        assert_eq!(results.len(), 1);
-        assert!(results[0].contains("Domain/Communication/AttachmentTest.php"));
-    }
-
-    #[test]
-    fn test_grep_search_nonexistent_directory() {
-        use tempfile::TempDir;
-
-        let temp_dir = TempDir::new().unwrap();
-
-        let source_file = "src/Domain/Attachment.php";
-        let search_dirs = vec!["nonexistent/dir".to_string()];
-        let pattern = "CoversClass({basename}::class)";
-
-        let results = grep_search_with_runner(
-            &[source_file],
-            &search_dirs,
-            pattern,
-            temp_dir.path(),
-            &RealProcessRunner,
-        )
-        .tests;
-
-        assert!(results.is_empty());
-    }
-
-    #[test]
-    fn test_grep_search_multiple_matches() {
-        use std::fs;
-        use tempfile::TempDir;
-
-        let temp_dir = TempDir::new().unwrap();
-        let search_dir = temp_dir.path().join("tests/Unit");
-        fs::create_dir_all(&search_dir).unwrap();
-
-        // Create multiple test files that reference the same class
-        let test_file1 = search_dir.join("AttachmentTest.php");
-        fs::write(&test_file1, "#[CoversClass(Attachment::class)]").unwrap();
-
-        let test_file2 = search_dir.join("AttachmentIntegrationTest.php");
-        fs::write(&test_file2, "#[CoversClass(Attachment::class)]").unwrap();
-
-        let source_file = "src/Domain/Attachment.php";
-        let search_dirs = vec!["tests/Unit".to_string()];
-        let pattern = "CoversClass({basename}::class)";
-
-        let results = grep_search_with_runner(
-            &[source_file],
-            &search_dirs,
-            pattern,
-            temp_dir.path(),
-            &RealProcessRunner,
-        )
-        .tests;
-
-        assert_eq!(results.len(), 2);
-    }
-
-    #[test]
-    fn test_grep_search_empty_search_dirs() {
-        let results = grep_search_with_runner(
-            &["src/Domain/Attachment.php"],
-            &[],
-            "CoversClass({basename}::class)",
-            Path::new("/"),
-            &RealProcessRunner,
-        )
-        .tests;
-        assert!(results.is_empty());
-    }
-
-    #[test]
-    fn test_grep_search_empty_existing_directory() {
-        use std::fs;
-        use tempfile::TempDir;
-
-        let temp_dir = TempDir::new().unwrap();
-        fs::create_dir_all(temp_dir.path().join("tests/Empty")).unwrap();
-
-        let results = grep_search_with_runner(
-            &["src/Foo.php"],
-            &["tests/Empty".to_string()],
-            "CoversClass({basename}::class)",
-            temp_dir.path(),
-            &RealProcessRunner,
-        )
-        .tests;
-        assert!(results.is_empty(), "got: {results:?}");
-    }
-
-    mod grep_search_runner_tests {
+    mod grep_search_tests {
         use super::*;
+        use std::io::Read;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use tempfile::TempDir;
 
-        fn out(code: Option<i32>, stdout: &str, stderr: &str) -> ProcessOutput {
-            ProcessOutput {
-                code,
-                stdout: stdout.into(),
-                stderr: stderr.into(),
-            }
-        }
-
-        /// Temp project root with `dirs` created.
-        fn root_with(dirs: &[&str]) -> TempDir {
-            let temp_dir = TempDir::new().unwrap();
-            for d in dirs {
-                std::fs::create_dir_all(temp_dir.path().join(d)).unwrap();
-            }
-            temp_dir
-        }
-
-        fn search(
-            sources: &[&str],
-            dirs: &[&str],
-            pattern: &str,
-            root: &Path,
-            runner: &dyn ProcessRunner,
-        ) -> DiscoveredTests {
-            let dirs: Vec<String> = dirs.iter().map(|d| d.to_string()).collect();
-            grep_search_with_runner(sources, &dirs, pattern, root, runner)
-        }
-
-        #[test]
-        fn one_invocation_per_existing_dir_with_all_patterns_on_stdin() {
-            let root = root_with(&["tests/A", "tests/B"]);
-            let mut mock = MockProcessRunner::new();
-            // 3 sources x 2 existing dirs (+1 missing) -> exactly 2 runs;
-            // src/Foo.php and lib/Foo.php expand to the same pattern -> sent once
-            mock.expect_run()
-                .times(2)
-                .withf(|_, args, stdin| {
-                    args == ["-rl", "-f", "-", "."]
-                        && stdin == "CoversClass(Foo::class)\nCoversClass(Bar::class)\n"
-                })
-                .returning(|_, _, _| Ok(out(Some(1), "", "")));
-
-            let found = search(
-                &["src/Foo.php", "lib/Foo.php", "src/Bar.php"],
-                &["tests/A", "tests/Missing", "tests/B"],
-                "CoversClass({basename}::class)",
-                root.path(),
-                &mock,
-            );
-            assert_eq!(found, DiscoveredTests::default());
-        }
-
-        #[test]
-        fn no_source_files_runs_nothing() {
-            let root = root_with(&["tests"]);
-            let mut mock = MockProcessRunner::new();
-            mock.expect_run().times(0);
-
-            let found = search(&[], &["tests"], "p", root.path(), &mock);
-            assert_eq!(found, DiscoveredTests::default());
-        }
-
-        #[test]
-        fn dash_leading_pattern_passed_on_stdin_not_args() {
-            let root = root_with(&["tests"]);
-            let mut mock = MockProcessRunner::new();
-            mock.expect_run()
-                .times(1)
-                .withf(|_, args, stdin| args == ["-rl", "-f", "-", "."] && stdin == "--Foo\n")
-                .returning(|_, _, _| Ok(out(Some(1), "", "")));
-
-            search(
-                &["src/Foo.php"],
-                &["tests"],
-                "--{basename}",
-                root.path(),
-                &mock,
-            );
-        }
-
-        #[test]
-        fn spawn_failure_warns_with_dir_and_cause() {
-            let root = root_with(&["tests/Unit"]);
-            let mut mock = MockProcessRunner::new();
-            mock.expect_run().returning(|_, _, _| {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "grep not found",
-                ))
-            });
-
-            let found = search(&["src/Foo.php"], &["tests/Unit"], "p", root.path(), &mock);
-            assert!(found.tests.is_empty());
-            assert_eq!(
-                found.warnings,
-                vec!["test discovery: grep in `tests/Unit` failed: grep not found"]
-            );
-        }
-
-        #[test]
-        fn exit_1_is_no_match_without_warning() {
-            let root = root_with(&["tests/Unit"]);
-            let mut mock = MockProcessRunner::new();
-            mock.expect_run()
-                .returning(|_, _, _| Ok(out(Some(1), "", "ignored")));
-
-            let found = search(&["src/Foo.php"], &["tests/Unit"], "p", root.path(), &mock);
-            assert_eq!(found, DiscoveredTests::default());
-        }
-
-        #[test]
-        fn exit_2_keeps_partial_matches_and_warns_with_stderr_first_line() {
-            let root = root_with(&["tests/Unit"]);
-            let mut mock = MockProcessRunner::new();
-            mock.expect_run().returning(|_, _, _| {
-                Ok(out(
-                    Some(2),
-                    "./Partial.php\n",
-                    "\ngrep: Unmatched ( or \\(\nsecond line\n",
-                ))
-            });
-
-            let found = search(&["src/Foo.php"], &["tests/Unit"], "p", root.path(), &mock);
-            assert_eq!(found.tests, vec!["tests/Unit/Partial.php"]);
-            assert_eq!(
-                found.warnings,
-                vec![
-                    "test discovery: grep in `tests/Unit` failed: exit status 2: grep: Unmatched ( or \\("
-                ]
-            );
-        }
-
-        #[test]
-        fn exit_without_stderr_or_code_still_warns() {
-            let root = root_with(&["a", "b"]);
-            let mut mock = MockProcessRunner::new();
-            mock.expect_run().returning(|dir, _, _| {
-                Ok(if dir.ends_with("a") {
-                    out(Some(3), "", "")
-                } else {
-                    out(None, "", "")
-                })
-            });
-
-            let found = search(&["src/Foo.php"], &["a", "b"], "p", root.path(), &mock);
-            assert_eq!(
-                found.warnings,
-                vec![
-                    "test discovery: grep in `a` failed: exit status 3",
-                    "test discovery: grep in `b` failed: killed by signal",
-                ]
-            );
-        }
-
-        #[test]
-        fn failing_dir_does_not_drop_other_dirs_results() {
-            let root = root_with(&["tests/A", "tests/B"]);
-            let mut mock = MockProcessRunner::new();
-            mock.expect_run().times(2).returning(|dir, _, _| {
-                Ok(if dir.ends_with("tests/A") {
-                    out(Some(0), "./FromA.php\n", "")
-                } else {
-                    out(Some(2), "", "grep: boom")
-                })
-            });
-
-            let found = search(
-                &["src/Foo.php"],
-                &["tests/A", "tests/B"],
-                "p",
-                root.path(),
-                &mock,
-            );
-            assert_eq!(found.tests, vec!["tests/A/FromA.php".to_string()]);
-            assert_eq!(
-                found.warnings,
-                vec!["test discovery: grep in `tests/B` failed: exit status 2: grep: boom"]
-            );
-        }
-
-        const SEARCH: [&str; 4] = ["-rl", "-f", "-", "."];
-        const VALIDATE: [&str; 3] = ["-f", "-", "/dev/null"];
-
-        #[test]
-        fn invalid_pattern_is_dropped_and_valid_ones_rebatched() {
-            let root = root_with(&["tests"]);
-            let mut mock = MockProcessRunner::new();
-            mock.expect_run()
-                .times(1)
-                .withf(|_, args, stdin| args == SEARCH && stdin == "A\nBad[\nC\n")
-                .returning(|_, _, _| Ok(out(Some(2), "", "grep: Unmatched [")));
-            mock.expect_run()
-                .times(3)
-                .withf(|_, args, _| args == VALIDATE)
-                .returning(|_, _, stdin| {
-                    Ok(match stdin {
-                        "Bad[\n" => out(Some(2), "", "grep: Unmatched ["),
-                        _ => out(Some(1), "", ""),
-                    })
-                });
-            mock.expect_run()
-                .times(1)
-                .withf(|_, args, stdin| args == SEARCH && stdin == "A\nC\n")
-                .returning(|_, _, _| Ok(out(Some(0), "./ATest.php\n./CTest.php\n", "")));
-
-            let found = search(
-                &["src/A.php", "src/Bad[.php", "src/C.php"],
-                &["tests"],
-                "{basename}",
-                root.path(),
-                &mock,
-            );
-            assert_eq!(found.tests, vec!["tests/ATest.php", "tests/CTest.php"]);
-            assert_eq!(
-                found.warnings,
-                vec![
-                    "test discovery: invalid grep pattern `Bad[`: exit status 2: grep: Unmatched ["
-                ]
-            );
-        }
-
-        #[test]
-        fn all_patterns_valid_keeps_batched_result_without_rerun() {
-            // e.g. an unreadable file: exit 2 although every pattern is fine
-            let root = root_with(&["tests"]);
-            let mut mock = MockProcessRunner::new();
-            mock.expect_run()
-                .times(1)
-                .withf(|_, args, _| args == SEARCH)
-                .returning(|_, _, _| {
-                    Ok(out(
-                        Some(2),
-                        "./ATest.php\n",
-                        "grep: ./x: Permission denied",
-                    ))
-                });
-            mock.expect_run()
-                .times(2)
-                .withf(|_, args, _| args == VALIDATE)
-                .returning(|_, _, _| Ok(out(Some(1), "", "")));
-
-            let found = search(
-                &["src/A.php", "src/B.php"],
-                &["tests"],
-                "{basename}",
-                root.path(),
-                &mock,
-            );
-            assert_eq!(found.tests, vec!["tests/ATest.php"]);
-            assert_eq!(
-                found.warnings,
-                vec!["test discovery: grep in `tests` failed: exit status 2: grep: ./x: Permission denied"]
-            );
-        }
-
-        #[test]
-        fn patterns_validated_once_across_dirs_and_warning_deduped() {
-            let root = root_with(&["a", "b"]);
-            let mut mock = MockProcessRunner::new();
-            mock.expect_run()
-                .times(2)
-                .withf(|_, args, stdin| args == SEARCH && stdin == "A\nBad[\n")
-                .returning(|_, _, _| Ok(out(Some(2), "", "grep: Unmatched [")));
-            mock.expect_run()
-                .times(2)
-                .withf(|_, args, _| args == VALIDATE)
-                .returning(|_, _, stdin| {
-                    Ok(out(
-                        if stdin == "Bad[\n" { Some(2) } else { Some(1) },
-                        "",
-                        "",
-                    ))
-                });
-            mock.expect_run()
-                .times(2)
-                .withf(|_, args, stdin| args == SEARCH && stdin == "A\n")
-                .returning(|_, _, _| Ok(out(Some(1), "", "")));
-
-            let found = search(
-                &["src/A.php", "src/Bad[.php"],
-                &["a", "b"],
-                "{basename}",
-                root.path(),
-                &mock,
-            );
-            assert_eq!(
-                found.warnings,
-                vec!["test discovery: invalid grep pattern `Bad[`: exit status 2"]
-            );
-        }
-
-        #[test]
-        fn only_invalid_patterns_skip_rebatch() {
-            let root = root_with(&["tests"]);
-            let mut mock = MockProcessRunner::new();
-            mock.expect_run()
-                .times(1)
-                .withf(|_, args, _| args == SEARCH)
-                .returning(|_, _, _| Ok(out(Some(2), "", "")));
-            mock.expect_run()
-                .times(2)
-                .withf(|_, args, _| args == VALIDATE)
-                .returning(|_, _, _| Ok(out(Some(2), "", "")));
-
-            let found = search(
-                &["src/[.php", "src/\\(.php"],
-                &["tests"],
-                "{basename}",
-                root.path(),
-                &mock,
-            );
-            assert!(found.tests.is_empty());
-            assert_eq!(found.warnings.len(), 2, "{:?}", found.warnings);
-        }
-
-        #[test]
-        fn timeout_or_spawn_error_with_several_patterns_is_not_rerun() {
-            let root = root_with(&["a", "b"]);
-            let mut mock = MockProcessRunner::new();
-            mock.expect_run().times(2).returning(|dir, _, _| {
-                let kind = if dir.ends_with("a") {
-                    std::io::ErrorKind::TimedOut
-                } else {
-                    std::io::ErrorKind::NotFound
-                };
-                Err(std::io::Error::new(kind, "nope"))
-            });
-
-            let found = search(
-                &["src/A.php", "src/B.php"],
-                &["a", "b"],
-                "{basename}",
-                root.path(),
-                &mock,
-            );
-            assert!(found.tests.is_empty());
-            assert_eq!(
-                found.warnings,
-                vec![
-                    "test discovery: grep in `a` failed: nope",
-                    "test discovery: grep in `b` failed: nope",
-                ]
-            );
-        }
-
-        #[test]
-        fn signal_kill_with_several_patterns_is_not_rerun() {
-            let root = root_with(&["tests"]);
-            let mut mock = MockProcessRunner::new();
-            mock.expect_run()
-                .times(1)
-                .returning(|_, _, _| Ok(out(None, "", "")));
-
-            let found = search(
-                &["src/A.php", "src/B.php"],
-                &["tests"],
-                "{basename}",
-                root.path(),
-                &mock,
-            );
-            assert_eq!(
-                found.warnings,
-                vec!["test discovery: grep in `tests` failed: killed by signal"]
-            );
-        }
-
-        #[test]
-        fn parses_grep_stdout_and_prepends_search_dir() {
-            let root = root_with(&["tests/Unit"]);
-            let mut mock = MockProcessRunner::new();
-            mock.expect_run().returning(|_, _, _| {
-                Ok(out(
-                    Some(0),
-                    "./Domain/FooTest.php\n./Domain/BarTest.php\n",
-                    "",
-                ))
-            });
-
-            let found = search(&["src/Foo.php"], &["tests/Unit"], "p", root.path(), &mock);
-            assert_eq!(
-                found.tests,
-                vec![
-                    "tests/Unit/Domain/FooTest.php".to_string(),
-                    "tests/Unit/Domain/BarTest.php".to_string(),
-                ]
-            );
-        }
-
-        #[test]
-        fn trims_whitespace_from_grep_output_lines() {
-            let root = root_with(&["tests"]);
-            let mut mock = MockProcessRunner::new();
-            mock.expect_run().returning(|_, _, _| {
-                Ok(out(Some(0), "  ./FooTest.php  \n\t./BarTest.php\t\n", ""))
-            });
-
-            let found = search(&["src/Foo.php"], &["tests"], "p", root.path(), &mock);
-            assert_eq!(
-                found.tests,
-                vec![
-                    "tests/FooTest.php".to_string(),
-                    "tests/BarTest.php".to_string(),
-                ]
-            );
-        }
-
-        #[test]
-        fn missing_directory_is_skipped_without_running_runner() {
-            let root = root_with(&[]);
-            let mut mock = MockProcessRunner::new();
-            mock.expect_run().times(0);
-
-            let found = search(&["src/Foo.php"], &["tests/Nope"], "p", root.path(), &mock);
-            assert_eq!(found, DiscoveredTests::default());
-        }
-
-        #[test]
-        fn find_related_tests_collects_grep_warnings() {
-            let root = root_with(&["tests"]);
-            let mut mock = MockProcessRunner::new();
-            mock.expect_run()
-                .returning(|_, _, _| Ok(out(Some(2), "", "grep: boom")));
-            let strategies = vec![TestDiscoveryStrategy::GrepSearch {
-                search_dirs: vec!["tests".to_string()],
-                pattern: "p".to_string(),
-            }];
-
-            let found =
-                find_related_tests_with_runner(&strategies, &["src/Foo.php"], root.path(), &mock);
-            assert!(found.tests.is_empty());
-            assert_eq!(
-                found.warnings,
-                vec!["test discovery: grep in `tests` failed: exit status 2: grep: boom"]
-            );
-        }
-    }
-
-    mod run_with_timeout_tests {
-        use super::*;
-
-        #[test]
-        fn kills_child_and_returns_timed_out() {
-            let mut command = Command::new("sleep");
-            command.arg("5");
-            let started = std::time::Instant::now();
-
-            let err = run_with_timeout(command, "", Duration::from_secs(1)).unwrap_err();
-            assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
-            assert_eq!(err.to_string(), "timed out after 1s");
-            assert!(started.elapsed() < Duration::from_secs(3));
-        }
-
-        #[test]
-        fn captures_exit_code_stdout_and_stderr() {
-            let mut command = Command::new("sh");
-            command.args(["-c", "echo out; echo err >&2; exit 2"]);
-
-            let output = run_with_timeout(command, "", Duration::from_secs(10)).unwrap();
-            assert_eq!(output.code, Some(2));
-            assert_eq!(output.stdout, "out\n");
-            assert_eq!(output.stderr, "err\n");
-        }
-
-        #[test]
-        fn feeds_stdin() {
-            let command = Command::new("cat");
-            let output = run_with_timeout(command, "a\nb\n", Duration::from_secs(10)).unwrap();
-            assert_eq!(output.stdout, "a\nb\n");
-        }
-
-        #[test]
-        fn child_ignoring_large_stdin_is_not_an_error() {
-            // `true` exits without reading: the writer hits EPIPE, ignored
-            let command = Command::new("true");
-            let input = "x".repeat(1 << 20);
-            let output = run_with_timeout(command, &input, Duration::from_secs(10)).unwrap();
-            assert_eq!(output.code, Some(0));
-        }
-
-        #[test]
-        fn spawn_failure_is_error() {
-            let command = Command::new("definitely-not-a-real-binary-ci-tui");
-            assert!(run_with_timeout(command, "", Duration::from_secs(1)).is_err());
-        }
-    }
-
-    mod grep_search_real_grep_tests {
-        use super::*;
-        use tempfile::TempDir;
-
-        fn write(root: &Path, path: &str, content: &str) {
+        fn write(root: &Path, path: &str, content: impl AsRef<[u8]>) {
             let full = root.join(path);
             std::fs::create_dir_all(full.parent().unwrap()).unwrap();
             std::fs::write(full, content).unwrap();
+        }
+
+        /// `grep_search` of `sources` over `dirs` with `options`, tests
+        /// sorted (walk order is not part of the contract)
+        fn search_in(
+            root: &Path,
+            sources: &[&str],
+            dirs: &[&str],
+            pattern: &str,
+            options: &SearchOptions,
+        ) -> DiscoveredTests {
+            let dirs: Vec<String> = dirs.iter().map(|d| d.to_string()).collect();
+            let mut found = grep_search(sources, &dirs, pattern, root, options);
+            found.tests.sort();
+            found
+        }
+
+        /// [`search_in`] over `tests/` with the production options
+        fn search(root: &Path, sources: &[&str], pattern: &str) -> DiscoveredTests {
+            search_in(root, sources, &["tests"], pattern, &SearchOptions::DEFAULT)
+        }
+
+        /// `found` is exactly `tests`, without warnings
+        fn assert_found(found: &DiscoveredTests, tests: &[&str]) {
+            assert_eq!(found.tests, tests);
+            assert!(found.warnings.is_empty(), "{:?}", found.warnings);
+        }
+
+        const COVERS: &str = r"CoversClass\({basename}::class\)";
+
+        #[test]
+        fn finds_matching_files_in_nested_dirs() {
+            let root = TempDir::new().unwrap();
+            let r = root.path();
+            write(
+                r,
+                "tests/Unit/AttachmentTest.php",
+                "#[CoversClass(Attachment::class)]",
+            );
+            write(
+                r,
+                "tests/Unit/Domain/AttachmentIntegrationTest.php",
+                "<?php\n#[CoversClass(Attachment::class)]\nclass AttachmentIntegrationTest {}",
+            );
+            write(
+                r,
+                "tests/Unit/OtherTest.php",
+                "class OtherTest extends TestCase {}",
+            );
+
+            let options = &SearchOptions::DEFAULT;
+            let found = search_in(
+                r,
+                &["src/Domain/Attachment.php"],
+                &["tests/Unit"],
+                COVERS,
+                options,
+            );
+            assert_found(
+                &found,
+                &[
+                    "tests/Unit/AttachmentTest.php",
+                    "tests/Unit/Domain/AttachmentIntegrationTest.php",
+                ],
+            );
+        }
+
+        #[rstest]
+        #[case::no_dirs(&[])]
+        #[case::missing_dir(&["nonexistent/dir"])]
+        #[case::empty_dir(&["tests/Empty"])]
+        fn no_searchable_dir_finds_nothing(#[case] dirs: &[&str]) {
+            let root = TempDir::new().unwrap();
+            std::fs::create_dir_all(root.path().join("tests/Empty")).unwrap();
+            write(root.path(), "other/FooTest.php", "CoversClass(Foo::class)");
+
+            let found = search_in(
+                root.path(),
+                &["src/Foo.php"],
+                dirs,
+                COVERS,
+                &SearchOptions::DEFAULT,
+            );
+            assert_eq!(found, DiscoveredTests::default());
+        }
+
+        #[test]
+        fn missing_dir_skipped_and_other_dirs_searched() {
+            let root = TempDir::new().unwrap();
+            write(root.path(), "b/FooTest.php", "Foo");
+
+            let options = &SearchOptions::DEFAULT;
+            let found = search_in(
+                root.path(),
+                &["src/Foo.php"],
+                &["a", "b"],
+                "{basename}",
+                options,
+            );
+            assert_found(&found, &["b/FooTest.php"]);
+        }
+
+        #[test]
+        fn no_source_files_finds_nothing() {
+            let root = TempDir::new().unwrap();
+            write(root.path(), "tests/FooTest.php", "anything");
+
+            assert_eq!(search(root.path(), &[], ""), DiscoveredTests::default());
         }
 
         #[test]
@@ -1491,20 +1126,19 @@ class OtherTest extends TestCase {}
             write(r, "tests/B/nested/BarTest.php", "CoversClass(Bar::class)");
             let strategies = vec![TestDiscoveryStrategy::GrepSearch {
                 search_dirs: vec!["tests/A".to_string(), "tests/B".to_string()],
-                pattern: "CoversClass({basename}::class)".to_string(),
+                pattern: COVERS.to_string(),
             }];
 
             let found = find_related_tests(&strategies, &["src/Foo.php", "src/Bar.php"], r);
-            assert_eq!(
-                found.tests,
-                vec![
+            assert_found(
+                &found,
+                &[
                     "tests/A/BarTest.php",
                     "tests/A/BothTest.php",
                     "tests/A/FooTest.php",
                     "tests/B/nested/BarTest.php",
-                ]
+                ],
             );
-            assert!(found.warnings.is_empty(), "{:?}", found.warnings);
         }
 
         #[test]
@@ -1513,57 +1147,551 @@ class OtherTest extends TestCase {}
             write(root.path(), "tests/FlagTest.sh", "run --Foo now");
             write(root.path(), "tests/Other.sh", "nothing");
 
-            let found = search_real(root.path(), &["src/Foo.sh"], "--{basename}");
-            assert_eq!(found.tests, vec!["tests/FlagTest.sh"]);
-            assert!(found.warnings.is_empty(), "{:?}", found.warnings);
+            let found = search(root.path(), &["src/Foo.sh"], "--{basename}");
+            assert_found(&found, &["tests/FlagTest.sh"]);
         }
 
-        #[test]
-        fn invalid_regex_warns_with_grep_stderr() {
+        #[rstest]
+        #[case::docs_example(r"class\s+\w*{basename}Test")]
+        #[case::plus(r"class +{basename}Test")]
+        #[case::alternation(r"class (Foo|{basename})Test")]
+        #[case::star(r"class\s*\w*{basename}Test")]
+        fn rust_regex_syntax_discovers_test(#[case] pattern: &str) {
             let root = TempDir::new().unwrap();
-            write(root.path(), "tests/FooTest.php", "Foo");
-
-            let found = search_real(root.path(), &["src/Foo.php"], "\\({basename}");
-            assert!(found.tests.is_empty());
-            assert_eq!(found.warnings.len(), 1, "{:?}", found.warnings);
-            assert!(
-                found.warnings[0]
-                    .starts_with("test discovery: grep in `tests` failed: exit status 2: "),
-                "{}",
-                found.warnings[0]
+            write(
+                root.path(),
+                "tests/UserServiceTest.php",
+                "<?php\nclass UserServiceTest extends TestCase {}\n",
             );
+            write(
+                root.path(),
+                "tests/OtherTest.php",
+                "<?php\nclass OtherTest {}\n",
+            );
+
+            let found = search(root.path(), &["src/UserService.php"], pattern);
+            assert_found(&found, &["tests/UserServiceTest.php"]);
         }
 
         #[test]
-        fn invalid_pattern_does_not_drop_valid_patterns_matches() {
+        fn bre_escapes_are_literal_characters() {
+            let root = TempDir::new().unwrap();
+            write(root.path(), "tests/FooTest.php", "class FooTest");
+            write(
+                root.path(),
+                "tests/UserServiceTest.php",
+                "class UserServiceTest",
+            );
+            write(
+                root.path(),
+                "tests/LiteralTest.php",
+                "class (Foo|UserService)Test",
+            );
+
+            let found = search(
+                root.path(),
+                &["src/UserService.php"],
+                r"class \(Foo\|{basename}\)Test",
+            );
+            assert_found(&found, &["tests/LiteralTest.php"]);
+        }
+
+        /// A test naming the changed file literally is found, a decoy the
+        /// unescaped value would match (or the escaped one must not) is not.
+        #[rstest]
+        #[case::brackets(
+            "pages/[id].tsx",
+            "from '.*/{basename}'",
+            "import P from '../pages/[id]'",
+            "import d from '../lib/d'"
+        )]
+        #[case::spread(
+            "pages/[...slug].tsx",
+            "from '.*/{basename}'",
+            "import S from '../pages/[...slug]'",
+            "import d from '../lib/d'"
+        )]
+        #[case::dot("src/foo.bar.ts", "{basename}", "import 'foo.bar'", "import 'fooXbar'")]
+        #[case::plus(
+            "src/routes/+page.svelte",
+            "{filename}",
+            "render(+page.svelte)",
+            "render(page.svelte)"
+        )]
+        #[case::dollar("app/routes/$id.tsx", "/{basename}'", "from './$id'", "from './id'")]
+        #[case::parens(
+            "app/(group)/layout.tsx",
+            "{path}'",
+            "from '../app/(group)/layout'",
+            "from '../app/group/layout'"
+        )]
+        #[case::quantifier_repeats_whole_value(
+            "src/Foo.php",
+            "use {basename}?;",
+            "use Foo;",
+            "use Fo;"
+        )]
+        #[case::quantifier_allows_no_value("src/Foo.php", "use {basename}?;", "use ;", "use Fo;")]
+        #[case::verbose_mode_keeps_value_spaces(
+            "src/My Widget.ts",
+            r"(?x) import \s+ {basename}",
+            "import My Widget",
+            "import MyWidget"
+        )]
+        fn placeholder_values_match_literally(
+            #[case] source: &str,
+            #[case] pattern: &str,
+            #[case] target: &str,
+            #[case] decoy: &str,
+        ) {
+            let root = TempDir::new().unwrap();
+            write(root.path(), "tests/target.test.ts", target);
+            write(root.path(), "tests/decoy.test.ts", decoy);
+
+            let found = search(root.path(), &[source], pattern);
+            assert_found(&found, &["tests/target.test.ts"]);
+        }
+
+        #[test]
+        fn source_names_with_metacharacters_match_literally() {
             let root = TempDir::new().unwrap();
             write(root.path(), "tests/FooTest.php", "uses Foo");
             write(root.path(), "tests/PageTest.tsx", "renders [[...slug]]");
+            write(root.path(), "tests/Other.tsx", "renders s");
 
-            let found = search_real(
+            let found = search(
                 root.path(),
                 &["app/[[...slug]].tsx", "src/Foo.php"],
                 "{basename}",
             );
+            assert_found(&found, &["tests/FooTest.php", "tests/PageTest.tsx"]);
+        }
+
+        /// An empty value (`Makefile` has no extension and no dir) still
+        /// compiles: a quantifier after it repeats the empty value
+        #[rstest]
+        #[case::repeated_empty_extension("{extension}+{basename}")]
+        #[case::anchored_empty_dirname("^{dirname}{basename}")]
+        fn empty_value_compiles(#[case] pattern: &str) {
+            let root = TempDir::new().unwrap();
+            write(root.path(), "tests/MakeTest.sh", "Makefile rules\n");
+
+            let found = search(root.path(), &["Makefile"], pattern);
+            assert_found(&found, &["tests/MakeTest.sh"]);
+        }
+
+        #[test]
+        fn invalid_pattern_warns_once() {
+            // Edge case: built without load-time validation
+            let root = TempDir::new().unwrap();
+            write(root.path(), "a/FooTest.php", "(Foo");
+            write(root.path(), "b/FooTest.php", "(Foo");
+
+            let options = &SearchOptions::DEFAULT;
+            let found = search_in(
+                root.path(),
+                &["src/Foo.php", "src/Bar.php"],
+                &["a", "b"],
+                "({basename}",
+                options,
+            );
+            assert!(found.tests.is_empty());
+            assert_eq!(
+                found.warnings,
+                vec!["test discovery: invalid pattern `({basename}`: unclosed group"]
+            );
+        }
+
+        #[test]
+        fn pattern_too_big_alone_is_dropped_others_kept() {
+            let root = TempDir::new().unwrap();
+            let long = "L".repeat(10_000);
+            let long_source = format!("src/{long}.php");
+            write(root.path(), "tests/FooTest.php", "Foo");
+            write(root.path(), "tests/LongTest.php", &long);
+            let options = SearchOptions {
+                size_limit: 20_000,
+                ..SearchOptions::DEFAULT
+            };
+
+            let sources = ["src/Foo.php", long_source.as_str()];
+            let found = search_in(root.path(), &sources, &["tests"], "{basename}", &options);
             assert_eq!(found.tests, vec!["tests/FooTest.php"]);
             assert_eq!(found.warnings.len(), 1, "{:?}", found.warnings);
+            let prefix = format!("test discovery: pattern for `{long_source}` dropped: ");
             assert!(
-                found.warnings[0].starts_with(
-                    "test discovery: invalid grep pattern `[[...slug]]`: exit status 2"
-                ),
+                found.warnings[0].starts_with(&prefix),
                 "{}",
                 found.warnings[0]
             );
         }
 
-        fn search_real(root: &Path, sources: &[&str], pattern: &str) -> DiscoveredTests {
-            grep_search_with_runner(
-                sources,
-                &["tests".to_string()],
-                pattern,
-                root,
-                &RealProcessRunner,
-            )
+        #[test]
+        fn hidden_and_gitignored_files_are_searched() {
+            let root = TempDir::new().unwrap();
+            let r = root.path();
+            write(r, "tests/.gitignore", "*.php\n.hidden/\n");
+            write(r, "tests/.FooTest.php", "Foo");
+            write(r, "tests/.hidden/FooTest.php", "Foo");
+
+            let found = search(r, &["src/Foo.php"], "{basename}");
+            assert_found(&found, &["tests/.FooTest.php", "tests/.hidden/FooTest.php"]);
+        }
+
+        #[test]
+        fn matching_binary_file_is_listed() {
+            let root = TempDir::new().unwrap();
+            write(root.path(), "tests/blob.bin", b"\x00\xffFoo\x00\n");
+
+            let found = search(root.path(), &["src/Foo.php"], "{basename}");
+            assert_found(&found, &["tests/blob.bin"]);
+        }
+
+        /// Matching is per line, like grep: each line is the haystack, so
+        /// `^` / `$` / `\A` / `\z` anchor each line and a match never spans
+        /// a line break.
+        #[rstest]
+        #[case::caret_per_line(r"^use .*\\{basename};$", "<?php\nuse App\\Foo;\n", true)]
+        #[case::caret_not_mid_line(r"^use .*\\{basename};", "<?php // use App\\Foo;\n", false)]
+        #[case::start_of_text_per_line(r"\Ause {basename};", "<?php\n\nuse Foo;\n", true)]
+        #[case::end_of_text_per_line(r"use {basename};\z", "<?php\nuse Foo;\n}\n", true)]
+        #[case::multi_line_off_per_line(r"(?-m)^use {basename};", "<?php\n\nuse Foo;\n", true)]
+        #[case::multi_line_off_with_flags(r"(?i-m)^USE {basename};$", "<?php\n\nuse Foo;\n", true)]
+        #[case::multi_line_off_after_other_flag(
+            r"(?-sm)^use {basename};",
+            "<?php\n\nuse Foo;\n",
+            true
+        )]
+        #[case::crlf_end_per_line(r"(?R){basename}\r$", "Foo\r\nother\r\n", true)]
+        #[case::no_match_across_lines(r"class\s*{basename}Test", "class\nFooTest\n", false)]
+        #[case::empty_pattern_matches_a_line("", "x", true)]
+        #[case::empty_pattern_skips_empty_file("", "", false)]
+        fn matching_is_line_oriented(
+            #[case] pattern: &str,
+            #[case] content: &str,
+            #[case] found: bool,
+        ) {
+            let root = TempDir::new().unwrap();
+            write(root.path(), "tests/FooTest.php", content);
+
+            let expected: &[&str] = if found { &["tests/FooTest.php"] } else { &[] };
+            assert_found(&search(root.path(), &["src/Foo.php"], pattern), expected);
+        }
+
+        static MAX_READ: AtomicUsize = AtomicUsize::new(0);
+
+        /// A file whose reads record the largest buffer asked for
+        fn open_recording(path: &Path) -> std::io::Result<Box<dyn Read>> {
+            struct Recording(std::fs::File);
+            impl Read for Recording {
+                fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                    MAX_READ.fetch_max(buf.len(), Ordering::Relaxed);
+                    self.0.read(buf)
+                }
+            }
+            Ok(Box::new(Recording(std::fs::File::open(path)?)))
+        }
+
+        #[test]
+        fn file_is_streamed_in_chunks_matching_lines_across_them() {
+            let root = TempDir::new().unwrap();
+            // `Foo` straddles the 8-byte chunk boundary (bytes 6..9); the
+            // decoy's `Fo` / `o` are split by a newline, not a chunk
+            write(
+                root.path(),
+                "tests/FooTest.php",
+                "abc\nx Foo y\nzzzzzzzzzzzz\n",
+            );
+            write(
+                root.path(),
+                "tests/Other.php",
+                "abc\nx Fo\no y\nzzzzzzzzzzzz\n",
+            );
+            let options = SearchOptions {
+                chunk_size: 8,
+                open: open_recording,
+                ..SearchOptions::DEFAULT
+            };
+
+            let found = search_in(
+                root.path(),
+                &["src/Foo.php"],
+                &["tests"],
+                "{basename}",
+                &options,
+            );
+            assert_found(&found, &["tests/FooTest.php"]);
+            let max = MAX_READ.load(Ordering::Relaxed);
+            assert!((1..=8).contains(&max), "largest read: {max} bytes");
+        }
+
+        #[test]
+        fn line_longer_than_chunk_is_matched_whole() {
+            let root = TempDir::new().unwrap();
+            let line = format!("{}Foo{}\n", "a".repeat(20), "b".repeat(20));
+            write(root.path(), "tests/FooTest.php", &line);
+            let options = SearchOptions {
+                chunk_size: 8,
+                ..SearchOptions::DEFAULT
+            };
+
+            let found = search_in(
+                root.path(),
+                &["src/Foo.php"],
+                &["tests"],
+                "^a+Foob+$",
+                &options,
+            );
+            assert_found(&found, &["tests/FooTest.php"]);
+        }
+
+        /// A read that never returns (stale network mount)
+        fn open_stuck(path: &Path) -> std::io::Result<Box<dyn Read>> {
+            if path.ends_with("Stuck.php") {
+                std::thread::sleep(Duration::from_secs(3600));
+            }
+            Ok(Box::new(std::fs::File::open(path)?))
+        }
+
+        #[test]
+        fn blocked_read_times_out_keeping_matches_so_far() {
+            let root = TempDir::new().unwrap();
+            write(root.path(), "tests/FooTest.php", "Foo");
+            write(root.path(), "tests/Stuck.php", "Foo");
+            let options = SearchOptions {
+                timeout: Duration::from_millis(300),
+                open: open_stuck,
+                ..SearchOptions::DEFAULT
+            };
+            let started = Instant::now();
+
+            let found = search_in(
+                root.path(),
+                &["src/Foo.php"],
+                &["tests"],
+                "{basename}",
+                &options,
+            );
+            assert!(started.elapsed() < Duration::from_secs(5));
+            assert_eq!(found.tests, vec!["tests/FooTest.php"]);
+            assert_eq!(
+                found.warnings,
+                vec!["test discovery: search in `tests` failed: timed out after 0s"]
+            );
+        }
+
+        static ENDLESS_READS: AtomicUsize = AtomicUsize::new(0);
+
+        /// A reader that never ends: `x\n` forever, counting its reads
+        fn open_endless(_: &Path) -> std::io::Result<Box<dyn Read>> {
+            struct Endless;
+            impl Read for Endless {
+                fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                    ENDLESS_READS.fetch_add(1, Ordering::Relaxed);
+                    buf[..2].copy_from_slice(b"x\n");
+                    Ok(2)
+                }
+            }
+            Ok(Box::new(Endless))
+        }
+
+        #[test]
+        fn timed_out_walk_stops_reading_the_current_file() {
+            let root = TempDir::new().unwrap();
+            write(root.path(), "tests/Endless.php", "");
+            let options = SearchOptions {
+                timeout: Duration::from_millis(100),
+                open: open_endless,
+                ..SearchOptions::DEFAULT
+            };
+
+            let found = search_in(
+                root.path(),
+                &["src/Foo.php"],
+                &["tests"],
+                "{basename}",
+                &options,
+            );
+            assert_eq!(found.warnings.len(), 1, "{:?}", found.warnings);
+            std::thread::sleep(Duration::from_millis(50));
+            let after_stop = ENDLESS_READS.load(Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(ENDLESS_READS.load(Ordering::Relaxed), after_stop);
+        }
+
+        #[test]
+        fn line_over_limit_is_not_searched_with_a_warning() {
+            let root = TempDir::new().unwrap();
+            write(root.path(), "tests/FooTest.php", "Foo\n");
+            write(
+                root.path(),
+                "tests/min.js",
+                format!("Foo{}", "a".repeat(40)),
+            );
+            let options = SearchOptions {
+                chunk_size: 8,
+                line_limit: 32,
+                ..SearchOptions::DEFAULT
+            };
+
+            let found = search_in(
+                root.path(),
+                &["src/Foo.php"],
+                &["tests"],
+                "{basename}",
+                &options,
+            );
+            assert_eq!(found.tests, vec!["tests/FooTest.php"]);
+            assert_eq!(
+                found.warnings,
+                vec!["test discovery: search in `tests` failed: min.js: line longer than 32 bytes, not searched"]
+            );
+        }
+
+        #[test]
+        fn search_dir_that_is_a_file_warns() {
+            let root = TempDir::new().unwrap();
+            write(root.path(), "tests/file.txt", "Foo");
+
+            let found = search_in(
+                root.path(),
+                &["src/Foo.php"],
+                &["tests/file.txt"],
+                "{basename}",
+                &SearchOptions::DEFAULT,
+            );
+            assert!(found.tests.is_empty(), "{:?}", found.tests);
+            assert_eq!(
+                found.warnings,
+                vec!["test discovery: search in `tests/file.txt` failed: not a directory"]
+            );
+        }
+
+        /// Skipped as root (permissions don't apply)
+        #[cfg(unix)]
+        #[test]
+        fn inaccessible_search_dir_warns() {
+            use std::os::unix::fs::PermissionsExt;
+            let root = TempDir::new().unwrap();
+            write(root.path(), "locked/tests/FooTest.php", "Foo");
+            let lock = |mode| {
+                let perms = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions(root.path().join("locked"), perms).unwrap();
+            };
+            lock(0o000);
+            if root.path().join("locked/tests").metadata().is_ok() {
+                lock(0o755);
+                return;
+            }
+
+            let found = search_in(
+                root.path(),
+                &["src/Foo.php"],
+                &["locked/tests"],
+                "{basename}",
+                &SearchOptions::DEFAULT,
+            );
+            lock(0o755);
+            assert!(found.tests.is_empty());
+            assert_eq!(found.warnings.len(), 1, "{:?}", found.warnings);
+            let warning = &found.warnings[0];
+            let prefix = "test discovery: search in `locked/tests` failed: Permission denied";
+            assert!(warning.starts_with(prefix), "{warning}");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn symlinks_below_search_dir_are_not_followed() {
+            let root = TempDir::new().unwrap();
+            let r = root.path();
+            write(r, "outside/FooTest.php", "Foo");
+            write(r, "tests/RealTest.php", "Foo");
+            std::os::unix::fs::symlink(r.join("outside"), r.join("tests/linked_dir")).unwrap();
+            std::os::unix::fs::symlink(r.join("outside/FooTest.php"), r.join("tests/Linked.php"))
+                .unwrap();
+
+            let found = search(r, &["src/Foo.php"], "{basename}");
+            assert_found(&found, &["tests/RealTest.php"]);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn fifo_in_search_dir_does_not_hang() {
+            let root = TempDir::new().unwrap();
+            write(root.path(), "tests/FooTest.php", "Foo");
+            let status = std::process::Command::new("mkfifo")
+                .arg(root.path().join("tests/pipe"))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let started = Instant::now();
+
+            let found = search(root.path(), &["src/Foo.php"], "{basename}");
+            assert!(started.elapsed() < Duration::from_secs(5));
+            assert_found(&found, &["tests/FooTest.php"]);
+        }
+
+        /// Unreadable entries keep the other matches, one warning per dir.
+        /// Skipped as root (permissions don't apply).
+        #[cfg(unix)]
+        #[test]
+        fn unreadable_entries_keep_matches_and_warn_once() {
+            use std::os::unix::fs::PermissionsExt;
+            let root = TempDir::new().unwrap();
+            let r = root.path();
+            write(r, "tests/FooTest.php", "Foo");
+            write(r, "tests/locked/BarTest.php", "Foo");
+            write(r, "tests/Secret.php", "Foo");
+            let lock = |path: &str, mode| {
+                let perms = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions(r.join(path), perms).unwrap();
+            };
+            lock("tests/locked", 0o000);
+            lock("tests/Secret.php", 0o000);
+            if std::fs::read(r.join("tests/Secret.php")).is_ok() {
+                lock("tests/locked", 0o755);
+                return;
+            }
+
+            let found = search(r, &["src/Foo.php"], "{basename}");
+            lock("tests/locked", 0o755);
+            assert_eq!(found.tests, vec!["tests/FooTest.php"]);
+            assert_eq!(found.warnings.len(), 1, "{:?}", found.warnings);
+            let warning = &found.warnings[0];
+            assert!(
+                warning.starts_with("test discovery: search in `tests` failed: "),
+                "{warning}"
+            );
+            assert!(warning.contains("Permission denied"), "{warning}");
+            assert!(warning.ends_with(" (and 1 more)"), "{warning}");
+        }
+
+        #[rstest]
+        #[case::docs_example(r"class\s+\w*{basename}Test")]
+        #[case::repetition_after_placeholder("{basename}{2}")]
+        #[case::quantifier_after_empty_capable_value("{extension}+")]
+        #[case::empty("")]
+        #[case::unknown_braces_literal_after_escape(r"\{name\}{path}")]
+        #[case::placeholder_in_verbose_comment("(?x) {basename} # [{basename}]\n")]
+        #[case::compiled_size_depends_on_value(r"^(?:{dirname}){200000}Foo$")]
+        fn validate_pattern_accepts(#[case] pattern: &str) {
+            validate_pattern(pattern).unwrap();
+        }
+
+        #[rstest]
+        #[case::unclosed_group("class (Foo|{basename}Test", "unclosed group")]
+        #[case::bare_repetition("+{basename}", "repetition operator missing expression")]
+        #[case::escaped_placeholder_brace(r"\{basename}", "unopened group")]
+        #[case::placeholder_in_class(
+            "^[{basename}]$",
+            "placeholder `{basename}` inside a character class"
+        )]
+        #[case::placeholder_in_nested_class(
+            "[a[{path}]]",
+            "placeholder `{path}` inside a character class"
+        )]
+        fn validate_pattern_rejects_with_cause(#[case] pattern: &str, #[case] cause: &str) {
+            assert_eq!(validate_pattern(pattern).unwrap_err(), cause);
         }
     }
 }

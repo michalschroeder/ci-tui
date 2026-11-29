@@ -14,7 +14,7 @@ use crate::cache::saved_inputs;
 use crate::checks::{select_checks, CheckFiles, CheckToRun, Decision};
 use crate::config::CiConfig;
 use crate::git::{stat_listed, ChangedFiles, OnDisk, CLI_FILES_BASE_REF};
-use crate::test_discovery::run_with_timeout;
+use crate::utils::process::run_with_timeout;
 use anyhow::{Context, Result};
 use ignore::{DirEntry, WalkBuilder};
 use notify::event::{EventKind, ModifyKind, RemoveKind};

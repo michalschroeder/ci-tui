@@ -4,7 +4,7 @@
 use ci_tui::exit;
 
 mod common;
-use common::configs::{docker_yaml, local_yaml, yaml_check, YAML_HEAD};
+use common::configs::{docker_yaml, grep_only_discovery_yaml, local_yaml, yaml_check, YAML_HEAD};
 use common::{
     assert_code, commit, git, run_ci_tui, run_config, run_config_env, stderr, stdout, write,
 };
@@ -111,6 +111,23 @@ fn invalid_files_filter_regex_exits_2() {
     assert_code(&out, exit::CONFIG_ERROR);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("`files_filter`"), "{stderr}");
+}
+
+/// #273: a `grep_search` pattern that is not a valid Rust regex fails the
+/// load, naming the check and the pattern
+#[rstest::rstest]
+#[case::validate(&["validate"])]
+#[case::list(&["--list", "--files", "src/a.rs"])]
+fn invalid_grep_search_pattern_exits_2(#[case] args: &[&str]) {
+    let config = grep_only_discovery_yaml("class (Foo|{basename}Test");
+    let (_tmp, out) = run_config(&config, args);
+    assert_code(&out, exit::CONFIG_ERROR);
+    let stderr = stderr(&out);
+    assert!(
+        stderr.contains("checks.g.checks.c.triggers.test_discovery.strategies[0]")
+            && stderr.contains("invalid regex 'class (Foo|{basename}Test'"),
+        "{stderr}"
+    );
 }
 
 #[test]

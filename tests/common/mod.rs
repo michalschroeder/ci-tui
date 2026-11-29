@@ -253,6 +253,17 @@ pub fn write(dir: &std::path::Path, path: &str, content: &str) {
     std::fs::write(path, content).unwrap();
 }
 
+/// Write a file at `path` under `dir` that cannot be read (mode 000); false
+/// when it still can (running as root), so the caller skips its test
+#[allow(dead_code)]
+pub fn write_unreadable(dir: &std::path::Path, path: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    write(dir, path, "locked");
+    let path = dir.join(path);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::read(path).is_err()
+}
+
 /// `--simple` run in `dir` on `--files` (default `a.rs`) plus `extra` args
 #[allow(dead_code)]
 pub fn simple_run(dir: &std::path::Path, extra: &[&str]) -> std::process::Output {
