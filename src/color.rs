@@ -7,6 +7,12 @@
 //! terminal), which strips them when color is off. A process-wide switch
 //! (set once in `main`) avoids threading a flag through every print site.
 //! The TUI takes the flag explicitly (`App::color`) instead.
+//!
+//! The print macros never panic (`println!` does on a closed pipe or a full
+//! disk, and the release build aborts on a panic, skipping the guards that
+//! kill running commands): a failed stdout write is returned as
+//! [`StdoutError`] for the caller to stop its run on, a failed stderr write
+//! is ignored (nowhere left to report it).
 
 use std::borrow::Cow;
 use std::ffi::OsStr;
@@ -84,6 +90,50 @@ pub fn stderr_enabled() -> bool {
     STDERR_ENABLED.load(Ordering::Relaxed)
 }
 
+/// A failed console write to stdout: closed pipe (`| head`), full disk
+#[derive(Debug, thiserror::Error)]
+#[error("Failed to write to stdout")]
+pub struct StdoutError(#[source] pub std::io::Error);
+
+/// Outcome of a console stdout write ([`cprintln!`] / [`cprint!`])
+pub type Printed = Result<(), StdoutError>;
+
+/// `printed`, with a closed pipe (`BrokenPipe`: the reader went away, e.g.
+/// `| head`) as Ok: the run stops, but what is left of the output has no
+/// reader, which is no error
+pub fn closed_pipe_ok(printed: Printed) -> Printed {
+    match printed {
+        Err(StdoutError(e)) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        printed => printed,
+    }
+}
+
+/// Write `s` to stdout as is and flush, so a write error surfaces here
+/// instead of at exit
+pub fn write_stdout(s: &str) -> Printed {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    out.write_all(s.as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(StdoutError)
+}
+
+/// Write `s` to stderr; an error is ignored ([`ceprint!`])
+pub fn write_stderr(s: &str) {
+    use std::io::Write;
+    let _ = std::io::stderr().lock().write_all(s.as_bytes());
+}
+
+/// color-eyre hook for panic reports, which go to stderr: the dark theme
+/// with stderr color on, the blank one (no ANSI escapes) with it off
+pub fn panic_hook(colors: ConsoleColor) -> color_eyre::config::HookBuilder {
+    let hook = color_eyre::config::HookBuilder::default();
+    match colors.stderr {
+        true => hook,
+        false => hook.theme(color_eyre::config::Theme::new()),
+    }
+}
+
 /// `s` as is with color on; with color off, without ANSI CSI sequences
 /// (`ESC [`, param/intermediate bytes `0x20..=0x3F`, final byte
 /// `0x40..=0x7E`) and OSC sequences (`ESC ]` up to BEL or `ESC \`, e.g.
@@ -126,38 +176,41 @@ fn skip_osc(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     }
 }
 
-/// `println!` honoring the console color switch ([`enabled`])
+/// `println!` honoring the console color switch ([`enabled`]); a
+/// [`Printed`] instead of a panic on a write error
 macro_rules! cprintln {
     () => {
-        println!()
+        $crate::color::write_stdout("\n")
     };
     ($($arg:tt)*) => {
-        println!(
-            "{}",
-            $crate::color::paint(&format!($($arg)*), $crate::color::enabled())
-        )
+        $crate::color::write_stdout(&$crate::color::paint(
+            &format!("{}\n", format_args!($($arg)*)),
+            $crate::color::enabled(),
+        ))
     };
 }
 pub(crate) use cprintln;
 
-/// `print!` honoring the console color switch ([`enabled`])
+/// `print!` honoring the console color switch ([`enabled`]); a [`Printed`]
+/// instead of a panic on a write error
 macro_rules! cprint {
     ($($arg:tt)*) => {
-        print!(
-            "{}",
-            $crate::color::paint(&format!($($arg)*), $crate::color::enabled())
-        )
+        $crate::color::write_stdout(&$crate::color::paint(
+            &format!($($arg)*),
+            $crate::color::enabled(),
+        ))
     };
 }
 pub(crate) use cprint;
 
-/// `eprint!` honoring the stderr color switch ([`stderr_enabled`])
+/// `eprint!` honoring the stderr color switch ([`stderr_enabled`]); a write
+/// error is ignored instead of a panic
 macro_rules! ceprint {
     ($($arg:tt)*) => {
-        eprint!(
-            "{}",
-            $crate::color::paint(&format!($($arg)*), $crate::color::stderr_enabled())
-        )
+        $crate::color::write_stderr(&$crate::color::paint(
+            &format!($($arg)*),
+            $crate::color::stderr_enabled(),
+        ))
     };
 }
 pub(crate) use ceprint;
@@ -234,5 +287,53 @@ mod tests {
     #[test]
     fn test_paint_keeps_non_escape_text() {
         assert_eq!(paint("✓ ok [1] ~", false), "✓ ok [1] ~");
+    }
+
+    fn stdout_error(kind: std::io::ErrorKind) -> StdoutError {
+        StdoutError(std::io::Error::from(kind))
+    }
+
+    #[test]
+    fn test_closed_pipe_is_no_error() {
+        let closed = closed_pipe_ok(Err(stdout_error(std::io::ErrorKind::BrokenPipe)));
+        assert!(closed.is_ok());
+        assert!(closed_pipe_ok(Ok(())).is_ok());
+    }
+
+    #[test]
+    fn test_other_stdout_write_error_stays_an_error() {
+        let full = closed_pipe_ok(Err(stdout_error(std::io::ErrorKind::StorageFull)));
+        let err = anyhow::Error::from(full.unwrap_err());
+        let text = format!("{err:#}");
+        assert!(text.starts_with("Failed to write to stdout: "), "{text}");
+    }
+
+    /// Stderr color off (stdout on): the rendered panic report (of a caught
+    /// `panic!("boom")`) has no ANSI escape. One test only: building the
+    /// hooks sets color-spantrace's theme, once per process.
+    #[test]
+    fn test_panic_report_follows_stderr_color() {
+        use std::sync::{Arc, Mutex};
+        let colors = ConsoleColor {
+            stdout: true,
+            stderr: false,
+        };
+        let (hook, _) = panic_hook(colors).into_hooks();
+        let report = Arc::new(Mutex::new(String::new()));
+        let sink = Arc::clone(&report);
+        let previous = std::panic::take_hook();
+        // Only our panic: one of another test thread (plain `cargo test`)
+        // must not overwrite the report
+        std::panic::set_hook(Box::new(move |info| {
+            if info.payload().downcast_ref::<&str>() == Some(&"boom") {
+                *sink.lock().unwrap() = hook.panic_report(info).to_string();
+            }
+        }));
+        let _ = std::panic::catch_unwind(|| panic!("boom"));
+        // Drops our hook, and with it `sink`
+        std::panic::set_hook(previous);
+        let plain = Arc::into_inner(report).unwrap().into_inner().unwrap();
+        assert!(plain.contains("Message:  boom"), "{plain:?}");
+        assert!(!plain.contains('\x1b'), "{plain:?}");
     }
 }

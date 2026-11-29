@@ -1688,6 +1688,7 @@ mod cancel_tests {
     };
     use ci_tui::CheckToRun;
     use common::configs::{CheckBuilder, ConfigBuilder};
+    use common::is_dead;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -1755,16 +1756,8 @@ mod cancel_tests {
         }
     }
 
-    /// Gone or zombie (killed, not yet reaped by its new parent)
-    fn is_dead(pid: u32) -> bool {
-        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Err(_) => true,
-            Ok(stat) => stat
-                .rsplit_once(')')
-                .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
-        }
-    }
-
+    /// Polls without blocking the test's runtime (it delivers the kill), so
+    /// not via the blocking `common::wait_until`
     async fn assert_dies(pid: u32) {
         let deadline = Instant::now() + Duration::from_secs(3);
         while !is_dead(pid) {

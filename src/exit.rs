@@ -1,12 +1,15 @@
 //! Process exit codes: why a run failed, for scripts and CI callers (table in README).
 
-/// All selected checks passed
+/// All selected checks passed (stdout closed mid-run, e.g. `| head`: all
+/// that finished before; the run stops there)
 pub const SUCCESS: i32 = 0;
-/// At least one check (or fix command) failed
+/// At least one check (or fix command) failed (stdout closed mid-run: one
+/// that finished before)
 pub const CHECKS_FAILED: i32 = 1;
 /// Config file missing / invalid, or bad flag value (clap's usage code)
 pub const CONFIG_ERROR: i32 = 2;
-/// Git change detection failed, Docker unreachable, or other runtime error
+/// Git change detection failed, Docker unreachable, stdout write failed
+/// other than by a closed pipe (full disk), or other runtime error
 pub const ENV_ERROR: i32 = 3;
 /// Ctrl-C (128 + SIGINT)
 pub const INTERRUPTED: i32 = 130;
