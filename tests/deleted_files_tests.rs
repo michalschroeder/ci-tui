@@ -328,3 +328,57 @@ fn restoring_a_deleted_file_does_not_serve_its_pass() {
     assert_code(&out, exit::CHECKS_FAILED);
     assert!(!stdout(&out).contains("build cached"), "{}", stdout(&out));
 }
+
+/// Replace tracked file `src/b.rs` with a directory holding a README (no
+/// `.rs` file: nothing under it matches the old file's trigger)
+fn b_replaced_by_dir(dir: &Path) {
+    git(dir, &["rm", "-q", "src/b.rs"]);
+    write(dir, "src/b.rs/README.md", "now a dir\n");
+    git(dir, &["add", "-A"]);
+}
+
+/// A file replaced by a directory on the branch is a deletion: git lists
+/// its path (`D`), which is a directory on disk but no gitlink
+#[test]
+fn committed_file_replaced_by_a_directory_is_a_deletion() {
+    let tmp = base_repo();
+    let dir = tmp.path();
+    commit_feature(dir, b_replaced_by_dir);
+
+    let list = list(dir, &[]);
+    assert_changed(&list, &["src/b.rs/README.md"]);
+    assert!(list.contains("Deleted files (1):\n  src/b.rs\n"), "{list}");
+    assert_eq!(decision(&list, "build"), "run");
+
+    let out = simple(dir, &[]);
+    assert_code(&out, exit::CHECKS_FAILED);
+    assert!(stdout(&out).contains("✗ build"), "{}", stdout(&out));
+}
+
+/// Same for a staged replacement, in the default and the `--staged` listing
+#[rstest::rstest]
+#[case::uncommitted(&[])]
+#[case::staged(&["--staged"])]
+fn staged_file_replaced_by_a_directory_is_a_deletion(#[case] extra: &[&str]) {
+    let tmp = base_repo();
+    let dir = tmp.path();
+    b_replaced_by_dir(dir);
+
+    let list = list(dir, extra);
+    assert!(list.contains("Deleted files (1):\n  src/b.rs\n"), "{list}");
+    assert_eq!(decision(&list, "build"), "run");
+}
+
+/// A changed path a sparse checkout leaves off disk (skip-worktree) is a
+/// change, as before #270, not a deletion
+#[test]
+fn sparse_checkout_omitted_change_is_no_deletion() {
+    let tmp = base_repo();
+    let dir = tmp.path();
+    commit_feature(dir, |dir| write(dir, "src/a.rs", "fn a() { changed() }\n"));
+    git(dir, &["sparse-checkout", "set", "lib"]);
+    assert!(!dir.join("src/a.rs").exists(), "sparse checkout drops src/");
+
+    let list = list(dir, &[]);
+    assert_changed_only(&list, &["src/a.rs"]);
+}

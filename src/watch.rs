@@ -5,15 +5,15 @@
 //! dirs created later are added as they appear) feeds a thread that
 //! debounces bursts of saves into one batch ([`next_batch`]), keeps the
 //! exec-root-relative paths worth checking ([`keep_paths`]: also not editor
-//! temp files, not matched by `ignore_patterns`, not gitignored) and sends
-//! the checks they select to run automatically ([`affected_checks`]), each
-//! with its saved inputs ([`WatchBatch`]), to the TUI, which re-runs them
-//! like `r`.
+//! temp files, not matched by `ignore_patterns`, not gitignored; tracked
+//! files removed kept) and sends the checks they affect
+//! ([`affected_checks`]), each with its saved inputs ([`WatchBatch`]), to
+//! the TUI, which re-runs them like `r`.
 
 use crate::cache::saved_inputs;
-use crate::checks::{select_checks, CheckToRun, Decision};
+use crate::checks::{select_checks, CheckFiles, CheckToRun, Decision};
 use crate::config::CiConfig;
-use crate::git::{ChangedFiles, CLI_FILES_BASE_REF};
+use crate::git::{stat_listed, ChangedFiles, OnDisk, CLI_FILES_BASE_REF};
 use crate::test_discovery::run_with_timeout;
 use anyhow::{Context, Result};
 use ignore::{DirEntry, WalkBuilder};
@@ -35,7 +35,8 @@ const MAX_BATCH_WAIT: Duration = Duration::from_secs(2);
 /// Root-relative dirs never watched for saves: git's own writes and
 /// ci-tui's (result cache under `.git/`, logs) would re-trigger checks
 const ALWAYS_IGNORED: [&str; 2] = [".git/", ".ci-tui/"];
-/// Longest `git check-ignore` may take; the batch is dropped after it
+/// Longest a git command of [`keep_paths`] may take: after it a
+/// `check-ignore` drops the batch, a `diff` finds no tracked removals
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Running watcher; dropping it stops watching (and its batch thread)
@@ -266,9 +267,10 @@ fn next_batch<T>(rx: &Receiver<T>, quiet: Duration, max_wait: Duration) -> Optio
 /// Saved `paths` as sorted, deduped root-relative files worth checking:
 /// under `root`, not in `.git/` / `.ci-tui/`, not editor temp files, not
 /// matched by `ignore_patterns`, not directories, and not gitignored (none
-/// when git fails in a repo: better a lost batch than re-running on
-/// ignored files). Cheap filters first: a build can save thousands of
-/// paths per batch.
+/// of these when git fails in a repo: better a lost batch than re-running
+/// on ignored files). Cheap filters first: a build can save thousands of
+/// paths per batch. Tracked removals ([`tracked_removals`]) are kept,
+/// directory or gitignored: they are deletions.
 fn keep_paths(root: &Root, paths: Vec<PathBuf>, config: &CiConfig) -> Vec<String> {
     let mut files: Vec<String> = paths
         .into_iter()
@@ -280,20 +282,92 @@ fn keep_paths(root: &Root, paths: Vec<PathBuf>, config: &CiConfig) -> Vec<String
                     .into_owned(),
             )
         })
-        .filter(|file| !file.is_empty() && !ALWAYS_IGNORED.iter().any(|d| file.starts_with(d)))
-        .filter(|file| !is_editor_temp(file))
+        .filter(|file| worth_checking(file, config))
         .collect();
     files.sort();
     files.dedup();
-    files.retain(|file| !config.should_ignore_file(file) && !root.path.join(file).is_dir());
-    if files.is_empty() {
-        return files;
+    let listed = stat_listed(&root.path, files);
+    let removed = tracked_removals(root, &listed);
+    let mut files: Vec<String> = listed
+        .into_iter()
+        .filter(|(file, kind)| {
+            !matches!(kind, OnDisk::Dir | OnDisk::DirLink) && !removed.contains(file)
+        })
+        .map(|(file, _)| file)
+        .collect();
+    if !files.is_empty() {
+        match gitignored(root, &files) {
+            Some(ignored) => files.retain(|file| !ignored.contains(file)),
+            None => files.clear(),
+        }
     }
-    let Some(ignored) = gitignored(root, &files) else {
-        return Vec::new();
-    };
-    files.retain(|file| !ignored.contains(file));
+    files.extend(
+        removed
+            .into_iter()
+            .filter(|file| worth_checking(file, config)),
+    );
+    files.sort();
+    files.dedup();
     files
+}
+
+/// Root-relative `file` passes the cheap filters: not the root, not in
+/// `.git/` / `.ci-tui/`, not an editor temp file, not `ignore_patterns`
+fn worth_checking(file: &str, config: &CiConfig) -> bool {
+    !file.is_empty()
+        && !ALWAYS_IGNORED.iter().any(|d| file.starts_with(d))
+        && !is_editor_temp(file)
+        && !config.should_ignore_file(file)
+}
+
+/// The tracked files the saves removed: the working tree's deletions
+/// ([`deleted_in_worktree`]) that are a saved path (a tracked file replaced
+/// by a directory too) or under a saved path that is gone (a directory
+/// moved away is reported as its path only). Git listing them is the proof:
+/// `check-ignore` would call a `git rm`'d file matching `.gitignore`
+/// ignored. Empty outside a repo, when every saved path is a file, or when
+/// git fails.
+fn tracked_removals(root: &Root, listed: &[(String, OnDisk)]) -> HashSet<String> {
+    if !root.git || !listed.iter().any(|(_, kind)| kind.not_a_file()) {
+        return HashSet::new();
+    }
+    let Some(deleted) = deleted_in_worktree(root) else {
+        return HashSet::new();
+    };
+    let saved: HashSet<&str> = listed.iter().map(|(file, _)| file.as_str()).collect();
+    let gone: Vec<String> = listed
+        .iter()
+        .filter(|(_, kind)| *kind == OnDisk::Absent)
+        .map(|(file, _)| format!("{file}/"))
+        .collect();
+    let removed = |entry: &String| {
+        saved.contains(entry.as_str()) || gone.iter().any(|dir| entry.starts_with(dir))
+    };
+    deleted.into_iter().filter(removed).collect()
+}
+
+/// Tracked files missing from the working tree under `root` (relative to
+/// it): `git diff --diff-filter=D HEAD`. `None` when git fails (unborn
+/// HEAD too) or times out.
+fn deleted_in_worktree(root: &Root) -> Option<Vec<String>> {
+    let mut command = Command::new("git");
+    crate::utils::own_process_group(&mut command)
+        .args([
+            "diff",
+            "-z",
+            "--name-only",
+            "--no-renames",
+            "--relative",
+            "--diff-filter=D",
+            "HEAD",
+        ])
+        .current_dir(&root.path);
+    let output = run_with_timeout(command, "", GIT_TIMEOUT).ok()?;
+    if output.code != Some(0) {
+        return None;
+    }
+    let deleted = output.stdout.split('\0').filter(|path| !path.is_empty());
+    Some(deleted.map(str::to_string).collect())
 }
 
 /// Editor temp file written beside a save (by file name): vim's `4913`
@@ -334,16 +408,25 @@ fn gitignored(root: &Root, files: &[String]) -> Option<HashSet<String>> {
 
 /// Checks the saved `files` select to run automatically (not on-demand or
 /// skipped); none for no files. A saved path gone from `exec_root` (a
-/// removal) is a deletion ([`ChangedFiles::listed`]): it fires triggers,
-/// never reaches `{files}`. Blocking: test discovery reads files.
+/// removal, or a directory now) is a deletion ([`ChangedFiles::listed`]):
+/// it fires triggers, never reaches `{files}`. A `{files}` check whose
+/// matches are only deletions is skipped here but affected all the same:
+/// its refresh tells whether other changed files are left to run on.
+/// Blocking: test discovery reads files.
 pub fn affected_checks(config: &CiConfig, files: Vec<String>, exec_root: &Path) -> Vec<CheckToRun> {
     if files.is_empty() {
         return Vec::new();
     }
     let saved = ChangedFiles::listed(files, CLI_FILES_BASE_REF.to_string(), exec_root);
     let selected = select_checks(config, &saved, exec_root, false);
-    let runs = |check: &CheckToRun| check.decision() == Decision::Run;
-    selected.checks.into_iter().filter(runs).collect()
+    let affected = |check: &CheckToRun| match check.files {
+        CheckFiles::SkippedNoMatch => check
+            .trigger_inputs
+            .iter()
+            .any(|path| saved.deleted.contains(path)),
+        _ => check.decision() == Decision::Run,
+    };
+    selected.checks.into_iter().filter(affected).collect()
 }
 
 /// [`affected_checks`] of the saved `files`, each with its saved inputs,
@@ -405,8 +488,9 @@ checks:
     }
 
     /// #270: a removed file is a deletion: it fires the triggers it matches
-    /// but never reaches `{files}`, so a `{files}` check left with nothing
-    /// is skipped (not re-run) and one without runs its full command
+    /// but never reaches `{files}`. A check without `{files}` runs its full
+    /// command; a `{files}` check left with nothing is sent all the same:
+    /// its refresh decides (other changed files to run on, or skipped)
     #[test]
     fn test_removed_file_is_a_deletion() {
         // Edge case: `all` runs its full command on PHP changes
@@ -430,10 +514,29 @@ checks:
         let batch = watch_batch(&config, vec!["gone.php".to_string()], dir.path());
 
         let ids: Vec<&str> = batch.checks.iter().map(|c| c.check.id()).collect();
-        assert_eq!(ids, ["all"], "lint has no file left: skipped");
-        let all = &batch.checks[0];
+        assert_eq!(ids, ["lint", "all"]);
+        let (lint, all) = (&batch.checks[0], &batch.checks[1]);
+        assert_eq!(lint.check.files, crate::checks::CheckFiles::SkippedNoMatch);
         assert_eq!(all.check.files, crate::checks::CheckFiles::RunAll);
-        assert_eq!(all.saved, ["gone.php"], "the removal is its saved input");
+        for check in &batch.checks {
+            assert_eq!(check.saved, ["gone.php"], "the removal is its saved input");
+        }
+    }
+
+    /// guard: a save `files_filter` keeps out of `{files}` (no deletion)
+    /// leaves the check skipped: not sent
+    #[test]
+    fn test_files_filter_dropped_save_sends_no_skipped_check() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("A.php"), "a").unwrap();
+        let mut config = config();
+        let lint = &mut config.checks["fast"].checks["lint"];
+        let triggers = lint.triggers.as_mut().unwrap();
+        triggers.files_filter = Some(regex::Regex::new(r"Test\.php$").unwrap());
+
+        let checks = affected_checks(&config, vec!["A.php".to_string()], dir.path());
+
+        assert!(checks.is_empty(), "{:?}", ids(&checks));
     }
 
     /// `keep_paths` of `paths` under a fake root (no git: nothing gitignored)
@@ -664,6 +767,102 @@ checks:
         assert_eq!(gitignored(&root, &["a.php".to_string()]), None);
         let paths = vec![dir.path().join("a.php")];
         assert!(keep_paths(&root, paths, &config()).is_empty());
+    }
+
+    /// Run `git args` in `dir`, panicking on failure (throwaway identity)
+    fn git(dir: &Path, args: &[&str]) {
+        let identity = ["-c", "user.name=t", "-c", "user.email=t@t"];
+        let status = Command::new("git")
+            .args(identity)
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .expect("git must be installed");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    /// [`repo`] committing `files` (written, parent dirs created; force-added
+    /// so gitignored ones are tracked)
+    fn committed_repo(gitignore: &str, files: &[&str]) -> tempfile::TempDir {
+        let repo = repo(gitignore);
+        for file in files {
+            let path = repo.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "tracked").unwrap();
+        }
+        git(repo.path(), &["add", "-A", "-f"]);
+        git(repo.path(), &["commit", "-q", "-m", "base"]);
+        repo
+    }
+
+    /// `keep_paths` of `saved` (root-relative) in git repo `repo`
+    fn kept_in(repo: &Path, saved: &[&str]) -> Vec<String> {
+        let root = root(repo, true);
+        let paths = saved.iter().map(|f| repo.join(f)).collect();
+        keep_paths(&root, paths, &config())
+    }
+
+    /// #270: a dir moved out of the tree is reported as its path only; its
+    /// tracked files are the removals
+    #[test]
+    fn test_keep_paths_keeps_tracked_files_of_dir_moved_out() {
+        if in_git_hook() {
+            return;
+        }
+        let repo = committed_repo("", &["src/pkg/P.php", "src/pkg/Q.php", "src/A.php"]);
+        let away = tempfile::tempdir().unwrap();
+        std::fs::rename(repo.path().join("src/pkg"), away.path().join("pkg")).unwrap();
+
+        let kept = kept_in(repo.path(), &["src/pkg"]);
+
+        assert!(kept.contains(&"src/pkg/P.php".to_string()), "{kept:?}");
+        assert!(kept.contains(&"src/pkg/Q.php".to_string()), "{kept:?}");
+        assert!(!kept.contains(&"src/A.php".to_string()), "{kept:?}");
+    }
+
+    /// #270: `git rm` of a tracked file `.gitignore` matches: check-ignore
+    /// calls it ignored (no longer tracked), it is a removal all the same
+    #[test]
+    fn test_keep_paths_keeps_git_rm_of_ignored_tracked_file() {
+        if in_git_hook() {
+            return;
+        }
+        let repo = committed_repo("*.log\n", &["tracked.log"]);
+        git(repo.path(), &["rm", "-q", "tracked.log"]);
+
+        assert_eq!(kept_in(repo.path(), &["tracked.log"]), ["tracked.log"]);
+    }
+
+    /// #270: a tracked file replaced by a directory is a removal of the file,
+    /// a deletion for the checks
+    #[test]
+    fn test_keep_paths_keeps_file_replaced_by_dir() {
+        if in_git_hook() {
+            return;
+        }
+        let repo = committed_repo("", &["src/B.php"]);
+        std::fs::remove_file(repo.path().join("src/B.php")).unwrap();
+        std::fs::create_dir(repo.path().join("src/B.php")).unwrap();
+
+        let kept = kept_in(repo.path(), &["src/B.php"]);
+
+        assert_eq!(kept, ["src/B.php"]);
+        let saved = ChangedFiles::listed(kept, CLI_FILES_BASE_REF.to_string(), repo.path());
+        assert_eq!(saved.deleted, ["src/B.php"]);
+        assert!(saved.files.is_empty());
+    }
+
+    /// guard: an untracked gitignored file removed is still dropped
+    #[test]
+    fn test_keep_paths_drops_removed_untracked_ignored_file() {
+        if in_git_hook() {
+            return;
+        }
+        let repo = committed_repo("*.log\n", &["src/A.php"]);
+        std::fs::write(repo.path().join("a.log"), "").unwrap();
+        std::fs::remove_file(repo.path().join("a.log")).unwrap();
+
+        assert!(kept_in(repo.path(), &["a.log"]).is_empty());
     }
 
     /// Repo-relative dirs [`walk`] finds under `root`

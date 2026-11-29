@@ -559,9 +559,11 @@ impl Tasks {
 /// Run `check` after a git refresh (and its group's pre-commands with
 /// `setup`). `previous` is restored if the check no longer applies to the
 /// refreshed file list. With `auto_only` (`--watch`), a check the refresh
-/// leaves on-demand / skipped shows that instead of running. `None` when
-/// the check no longer applies (or no longer runs automatically with
-/// `auto_only`) or its setup failed (see [`TaskCtx::run_after_setup`])
+/// leaves on-demand / skipped shows that instead of running, and one that
+/// does not run automatically itself keeps `previous` when the refresh
+/// fails. `None` when the check no longer applies (or no longer runs
+/// automatically with `auto_only`) or its setup failed (see
+/// [`TaskCtx::run_after_setup`])
 async fn refresh_and_run(
     ctx: &TaskCtx,
     tx: &mpsc::Sender<TaskEvent>,
@@ -593,9 +595,14 @@ async fn refresh_and_run(
             }
             new_check
         }
-        // Git refresh failed - run with the existing check
+        // Git refresh failed - run with the existing check, unless that one
+        // does not run automatically (`--watch`: a deletion-only match)
         Err(message) => {
             let _ = tx.send(TaskEvent::GitRefreshFailed(message)).await;
+            if auto_only && check.decision() != Decision::Run {
+                let _ = tx.send(TaskEvent::UnrecordedResult(previous)).await;
+                return None;
+            }
             check
         }
     };
@@ -866,7 +873,8 @@ fn spawn_refreshed_run(
 /// Start the `--watch` re-runs queued in `app` ([`App::queue_watch`]) that
 /// can start, like 'r' (git refresh, then the check; recorded in the result
 /// cache). They run the check as the saves selected it, so a failed refresh
-/// runs that one, not the listed one (maybe on-demand / skipped). None
+/// runs that one, not the listed one (maybe on-demand / skipped); one the
+/// saves left skipped (only deletions matched) then keeps its result. None
 /// start while a fix or its verification runs ([`App::fixing`]). A check
 /// the runner still owes (pending, queued) stays queued through the
 /// runner's run, which this entry does not cancel (a later batch replaces
@@ -5251,6 +5259,100 @@ checks:
 
         assert!(app.run.watch_queue.is_empty());
         assert!(tasks.set.is_empty(), "nothing spawned");
+    }
+
+    /// [`git_watch_app`] with `php-lint` (`echo lint {files}`) on `a.php`
+    /// and `b.php`, both committed, `b.php` changed (`a.php` too with
+    /// `change_a`), then removed and its `--watch` batch sent
+    fn removal_of_only_match_in_batch(
+        dir: &Path,
+        change_a: bool,
+    ) -> (App, Tasks, mpsc::Receiver<TaskEvent>) {
+        let only = |c: &CheckToRun| c.id() == "php-lint";
+        let files = &["a.php", "b.php"];
+        let (mut app, mut tasks, rx) = git_watch_app(watch_config(), dir, files, only);
+        write(dir, "a.php", "a");
+        write(dir, "b.php", "b");
+        git(dir, &["add", "a.php", "b.php"]);
+        let identity = ["-c", "user.email=t@example.com", "-c", "user.name=t"];
+        git(
+            dir,
+            &[&identity[..], &["commit", "-q", "-m", "php"]].concat(),
+        );
+        if change_a {
+            write(dir, "a.php", "a changed");
+        }
+        write(dir, "b.php", "b changed");
+
+        std::fs::remove_file(dir.join("b.php")).unwrap();
+        handle_message(&mut app, touched(dir, &["b.php"]), &mut tasks);
+        (app, tasks, rx)
+    }
+
+    /// #270: a batch whose only match of a `{files}` check is a deletion
+    /// re-runs it after the refresh, on the changed files git still lists
+    #[tokio::test]
+    async fn test_watch_deletion_only_batch_reruns_on_remaining_files() {
+        if crate::watch::tests::in_git_hook() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut tasks, mut rx) = removal_of_only_match_in_batch(dir.path(), true);
+
+        assert_eq!(app.results["php-lint"].status, CheckStatus::Running);
+        handle_until(&mut app, &mut tasks, &mut rx, |e| {
+            matches!(e, TaskEvent::RetryResult(_))
+        })
+        .await;
+        let output = &app.results["php-lint"].output;
+        assert!(output.contains("lint a.php"), "{output}");
+        assert!(!output.contains("b.php"), "{output}");
+    }
+
+    /// #270: same with no changed file left: the refresh leaves the check
+    /// skipped, shown, not run
+    #[tokio::test]
+    async fn test_watch_deletion_only_batch_shows_skipped_without_files_left() {
+        if crate::watch::tests::in_git_hook() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut tasks, mut rx) = removal_of_only_match_in_batch(dir.path(), false);
+
+        assert_eq!(app.results["php-lint"].status, CheckStatus::Running);
+        handle_until(&mut app, &mut tasks, &mut rx, |e| {
+            assert!(!matches!(e, TaskEvent::RetryResult(_)), "must not run");
+            matches!(e, TaskEvent::UnrecordedResult(_))
+        })
+        .await;
+        assert_eq!(app.results["php-lint"].status, CheckStatus::Skipped);
+    }
+
+    /// The git refresh of a `--watch` run fails for a check the saves left
+    /// skipped (deletion-only match): not run, the refresh failure shown and
+    /// its previous result kept
+    #[tokio::test]
+    async fn test_watch_refresh_failure_keeps_skipped_saved_check_unrun() {
+        if OUTER_GIT_ENV.iter().any(|v| std::env::var_os(v).is_some()) {
+            eprintln!("skipped: outer git env set (running inside a git hook)");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap(); // not a repo: refresh fails
+        write(dir.path(), "a.php", "a");
+        let (mut app, mut tasks, mut rx) = watch_app(dir.path(), &["a.php"], |_| true);
+        app.changed_files.base_ref = "main".to_string();
+
+        std::fs::remove_file(dir.path().join("a.php")).unwrap();
+        handle_message(&mut app, touched(dir.path(), &["a.php"]), &mut tasks);
+        assert_eq!(app.results["php-lint"].status, CheckStatus::Running);
+        handle_until(&mut app, &mut tasks, &mut rx, |e| {
+            assert!(!matches!(e, TaskEvent::RetryResult(_)), "must not run");
+            matches!(e, TaskEvent::UnrecordedResult(_))
+        })
+        .await;
+
+        assert_refresh_failed(status_text(&app).unwrap());
+        assert_eq!(app.results["php-lint"].status, CheckStatus::Passed);
     }
 
     /// Saving a discovery check's source in the run's selection, or a test

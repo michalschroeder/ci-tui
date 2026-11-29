@@ -13,9 +13,13 @@
 //! Every change type is listed (no `--diff-filter`): type changes, unmerged
 //! paths and deletions too, and `--no-renames` lists a rename as its old and
 //! new path (explicit, so a user's `diff.renames` changes nothing). The
-//! listed paths are then split by what is on disk (`split_listed`): absent
-//! ones are [`ChangedFiles::deleted`], which fire triggers and count for the
-//! result cache but never reach `{files}`; directories are dropped.
+//! listed paths are then split by what is on disk (`split_listed`; the
+//! index, `git ls-files -s -t`, read only when one is no file there):
+//! absent ones are [`ChangedFiles::deleted`], which fire triggers and count
+//! for the result cache but never reach `{files}`, unless a sparse checkout
+//! left them off disk (skip-worktree: changed files); directories are
+//! dropped when the index holds them as gitlinks, else deletions (a file
+//! replaced by a directory).
 //!
 //! # Key Types
 //!
@@ -33,6 +37,7 @@ use crate::config::GitConfig;
 use anyhow::{Context, Result};
 use indexmap::IndexSet;
 use regex::Regex;
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -165,10 +170,16 @@ impl ChangedFiles {
     }
 
     /// `paths` changed under `root` (relative to it) against `base_ref`,
-    /// split into existing files and deletions, directories dropped
-    /// (`split_listed`)
+    /// split into existing files and deletions (`split_listed`) without
+    /// index info: a directory is a deletion too (`--watch` saves, which
+    /// keep only directories that were tracked files)
     pub fn listed(paths: Vec<String>, base_ref: String, root: &Path) -> Self {
-        let (files, deleted) = split_listed(root, paths);
+        Self::split(stat_listed(root, paths), base_ref, &IndexInfo::default())
+    }
+
+    /// `listed` paths split by what they are on disk and in `index`
+    fn split(listed: Vec<(String, OnDisk)>, base_ref: String, index: &IndexInfo) -> Self {
+        let (files, deleted) = split_listed(listed, index);
         Self {
             files,
             deleted,
@@ -219,31 +230,141 @@ fn matching<'a>(paths: &'a [String], re: &Regex) -> Vec<&'a str> {
         .collect()
 }
 
-/// `paths` (relative to `root`) split into (files, deleted), one
-/// `symlink_metadata` each. Presence, not git's change letter: one rule for
-/// every source (a change committed then deleted in the working tree is
-/// deleted, a committed deletion re-created on disk is a change, an
-/// index-only `git rm --cached` of a file on disk is a change).
-///
-/// - absent ([`absent`]; a dangling symlink exists): deleted, e.g. a
-///   removed submodule / nested-repo gitlink too
-/// - a directory, or a symlink to one (same test as `watch::keep_paths`):
-///   dropped. Diffs list a gitlink (submodule, `git add`ed nested repo) as
-///   one bare entry, which has no file to check or hash; its files belong
-///   to the other repo's CI
-/// - anything else, also a path that cannot be checked (permissions; no
-///   proof of a deletion): a file
-fn split_listed(root: &Path, paths: Vec<String>) -> (Vec<String>, Vec<String>) {
-    let (mut files, mut deleted) = (Vec::new(), Vec::new());
-    for path in paths {
-        let full = root.join(&path);
+/// What a listed path is on disk (one `symlink_metadata`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OnDisk {
+    /// A file, a dangling symlink, or a path that cannot be checked
+    /// (permissions: no proof of a deletion)
+    File,
+    /// A directory
+    Dir,
+    /// A symlink to a directory: a file to git (mode `120000`), with no
+    /// file content to check or hash; dropped like `watch::keep_paths` does
+    DirLink,
+    /// Nothing there ([`absent`])
+    Absent,
+}
+
+impl OnDisk {
+    /// A directory or nothing: a listed path git may know better about
+    /// (gitlink, skip-worktree, tracked removal)
+    pub(crate) fn not_a_file(self) -> bool {
+        matches!(self, Self::Dir | Self::Absent)
+    }
+}
+
+/// `paths` (relative to `root`) with what each is on disk there
+pub(crate) fn stat_listed(root: &Path, paths: Vec<String>) -> Vec<(String, OnDisk)> {
+    let on_disk = |path: &str| {
+        let full = root.join(path);
         match std::fs::symlink_metadata(&full) {
-            Ok(meta) if meta.is_dir() || meta.is_symlink() && full.is_dir() => {}
-            Err(e) if absent(&e) => deleted.push(path),
-            _ => files.push(path),
+            Ok(meta) if meta.is_dir() => OnDisk::Dir,
+            Ok(meta) if meta.is_symlink() && full.is_dir() => OnDisk::DirLink,
+            Err(e) if absent(&e) => OnDisk::Absent,
+            _ => OnDisk::File,
+        }
+    };
+    let with_kind = |path: String| {
+        let kind = on_disk(&path);
+        (path, kind)
+    };
+    paths.into_iter().map(with_kind).collect()
+}
+
+/// Index entries that tell apart a listed path that is no file on disk
+/// (`git ls-files -s -t`); `Default`: nothing known
+#[derive(Debug, Default)]
+struct IndexInfo {
+    /// Gitlinks (mode `160000`): submodules, `git add`ed nested repos
+    gitlinks: HashSet<String>,
+    /// Skip-worktree entries (tag `S`): left off disk by a sparse checkout
+    skip_worktree: HashSet<String>,
+}
+
+impl IndexInfo {
+    /// The index entries under `project_root`, relative to it like the
+    /// other listings
+    fn read(project_root: &Path, executor: &impl GitExecutor) -> Result<Self> {
+        let args = ["ls-files", "-z", "-s", "-t"].map(String::from);
+        Ok(Self::parse(&executor.run_command(project_root, &args)?))
+    }
+
+    /// From `ls-files -z -s -t` output: `<tag> <mode> <sha> <stage>\t<path>`
+    /// entries, NUL-terminated
+    fn parse(out: &str) -> Self {
+        let entries: Vec<IndexEntry> = out.split('\0').filter_map(IndexEntry::parse).collect();
+        let paths = |keep: fn(&IndexEntry) -> bool| {
+            let kept = entries.iter().filter(|entry| keep(entry));
+            kept.map(|entry| entry.path.to_string()).collect()
+        };
+        Self {
+            gitlinks: paths(|entry| entry.mode == "160000"),
+            skip_worktree: paths(|entry| entry.tag == "S"),
+        }
+    }
+}
+
+/// One `ls-files -s -t` entry, the fields [`IndexInfo`] reads
+struct IndexEntry<'a> {
+    tag: &'a str,
+    mode: &'a str,
+    path: &'a str,
+}
+
+impl<'a> IndexEntry<'a> {
+    /// From `<tag> <mode> <sha> <stage>\t<path>`; `None` when malformed
+    fn parse(entry: &'a str) -> Option<Self> {
+        let (meta, path) = entry.split_once('\t')?;
+        let mut fields = meta.split(' ');
+        let (tag, mode) = (fields.next()?, fields.next()?);
+        Some(Self { tag, mode, path })
+    }
+}
+
+/// `listed` paths split into (files, deleted). Presence, not git's change
+/// letter: one rule for every source (a change committed then deleted in
+/// the working tree is deleted, a committed deletion re-created on disk is
+/// a change, an index-only `git rm --cached` of a file on disk is a
+/// change).
+///
+/// - a file: a file
+/// - a symlink to a directory: dropped (no file to check or hash)
+/// - a directory: dropped when `index` holds the path as a gitlink. Diffs
+///   list a gitlink (submodule, `git add`ed nested repo) as one bare
+///   entry, which has no file to check or hash; its files belong to the
+///   other repo's CI. Else deleted: a tracked file replaced by a
+///   directory, a removed gitlink whose checkout remains
+/// - absent (a dangling symlink exists): a file when `index` marks it
+///   skip-worktree (a sparse checkout left it off disk), else deleted,
+///   e.g. a removed submodule / nested-repo gitlink too
+fn split_listed(listed: Vec<(String, OnDisk)>, index: &IndexInfo) -> (Vec<String>, Vec<String>) {
+    let (mut files, mut deleted) = (Vec::new(), Vec::new());
+    for (path, on_disk) in listed {
+        match on_disk {
+            OnDisk::DirLink => {}
+            OnDisk::Dir if index.gitlinks.contains(&path) => {}
+            OnDisk::Absent if index.skip_worktree.contains(&path) => files.push(path),
+            OnDisk::Dir | OnDisk::Absent => deleted.push(path),
+            OnDisk::File => files.push(path),
         }
     }
     (files, deleted)
+}
+
+/// [`ChangedFiles`] of `paths` listed under `project_root`. The index is
+/// read only when a path is no file there (rare: most changes are edits).
+fn listed_in_repo(
+    project_root: &Path,
+    paths: Vec<String>,
+    base_ref: String,
+    executor: &impl GitExecutor,
+) -> Result<ChangedFiles> {
+    let listed = stat_listed(project_root, paths);
+    let index = match listed.iter().any(|(_, kind)| kind.not_a_file()) {
+        true => IndexInfo::read(project_root, executor)?,
+        false => IndexInfo::default(),
+    };
+    Ok(ChangedFiles::split(listed, base_ref, &index))
 }
 
 /// True when nothing exists at `path`, not even a dangling symlink
@@ -277,8 +398,9 @@ pub fn base_ref_candidates(git_config: &GitConfig) -> [String; 3] {
 /// Tries: `origin/{base_branch}`, `{base_branch}`, `{fallback_branch}`, and
 /// diffs against the first that exists. Lists committed, uncommitted and
 /// untracked paths under `project_root` (the execution root), relative to it.
-/// Entries that are directories there (submodules, nested repos) are dropped;
-/// paths absent there are deletions (see the module doc).
+/// Gitlink entries that are directories there (submodules, nested repos)
+/// are dropped; other directories and paths absent there are deletions
+/// (see the module doc).
 ///
 /// # Errors
 ///
@@ -335,8 +457,7 @@ fn changed_files_against_first(
     let uncommitted = run_uncommitted_diff(project_root, executor)?;
     let untracked = run_untracked_list(project_root, executor)?;
     let paths = union_paths([committed, uncommitted, untracked]);
-    let base_ref = base_ref.to_string();
-    Ok(ChangedFiles::listed(paths, base_ref, project_root))
+    listed_in_repo(project_root, paths, base_ref.to_string(), executor)
 }
 
 /// First of `candidates` that exists. `git rev-parse --verify` exits 1 for a
@@ -380,9 +501,9 @@ fn is_missing_ref(err: &anyhow::Error) -> bool {
 ///
 /// Only the index is read: no base ref, unstaged changes or untracked files.
 /// Paths as for [`detect_changes`]: under `project_root`, relative to it,
-/// directories dropped, absent ones deletions (a staged `git rm`, or a
-/// staged change since deleted on disk; a `git rm --cached` file still on
-/// disk is a change).
+/// gitlink directories dropped, absent ones deletions (a staged `git rm`,
+/// or a staged change since deleted on disk; a `git rm --cached` file still
+/// on disk is a change).
 ///
 /// # Errors
 ///
@@ -403,8 +524,7 @@ pub fn get_staged_files_with_executor(
         .context("could not read staged files from the git index")?;
     // Checks read the working tree: a staged path missing on disk (staged
     // `git rm`, or staged then deleted) is a deletion
-    let base_ref = STAGED_BASE_REF.to_string();
-    Ok(ChangedFiles::listed(paths, base_ref, project_root))
+    listed_in_repo(project_root, paths, STAGED_BASE_REF.to_string(), executor)
 }
 
 /// Paths changed between the merge base of `base_ref`, which resolved, and
@@ -1090,10 +1210,65 @@ mod tests {
         ];
         let paths = paths.map(String::from).to_vec();
 
-        let (files, deleted) = split_listed(root.0.path(), paths);
+        let listed = stat_listed(root.0.path(), paths);
+        let (files, deleted) = split_listed(listed, &IndexInfo::default());
 
         assert_eq!(files, ["a.rs", "l.rs", "locked/x.rs"]);
         assert_eq!(deleted, ["gone.rs", "a.rs/x", "d/new.rs"]);
+    }
+
+    /// A symlink to a directory is a file to git (mode 120000), neither a
+    /// gitlink nor a file replaced by a directory: dropped, never deleted
+    #[test]
+    fn split_listed_drops_symlink_to_dir() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("d")).unwrap();
+        std::os::unix::fs::symlink("d", root.path().join("link")).unwrap();
+
+        let listed = stat_listed(root.path(), vec!["link".to_string()]);
+        let (files, deleted) = split_listed(listed, &IndexInfo::default());
+
+        assert!(files.is_empty(), "{files:?}");
+        assert!(deleted.is_empty(), "{deleted:?}");
+    }
+
+    /// `ls-files -z -s -t` entries: gitlinks by mode, skip-worktree by tag
+    #[test]
+    fn index_info_parses_gitlinks_and_skip_worktree() {
+        let out = "H 100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0\ta.rs\0\
+                   H 160000 1111111111111111111111111111111111111111 0\tsub\0\
+                   S 100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0\tsrc/a b.rs\0";
+
+        let index = IndexInfo::parse(out);
+
+        assert_eq!(index.gitlinks, HashSet::from(["sub".to_string()]));
+        assert_eq!(
+            index.skip_worktree,
+            HashSet::from(["src/a b.rs".to_string()])
+        );
+    }
+
+    /// A directory is dropped only as a gitlink (else a file replaced by a
+    /// directory: deleted); an absent path is a change when skip-worktree
+    #[test]
+    fn split_listed_by_index() {
+        let index = IndexInfo {
+            gitlinks: HashSet::from(["sub".to_string()]),
+            skip_worktree: HashSet::from(["sparse.rs".to_string()]),
+        };
+        let listed = [
+            ("sub", OnDisk::Dir),
+            ("b.rs", OnDisk::Dir),
+            ("sparse.rs", OnDisk::Absent),
+            ("gone.rs", OnDisk::Absent),
+            ("a.rs", OnDisk::File),
+        ];
+        let listed = listed.map(|(path, kind)| (path.to_string(), kind)).to_vec();
+
+        let (files, deleted) = split_listed(listed, &index);
+
+        assert_eq!(files, ["sparse.rs", "a.rs"]);
+        assert_eq!(deleted, ["b.rs", "gone.rs"]);
     }
 
     #[test]
@@ -1133,6 +1308,22 @@ mod tests {
         args[0] == "diff"
     }
 
+    /// True for the untracked listing (`ls-files --others`)
+    fn is_untracked(args: &[String]) -> bool {
+        args[0] == "ls-files" && args.iter().any(|a| a == "--others")
+    }
+
+    /// Expect one index read (`ls-files -z -s -t`) answering `entries`
+    fn expect_index(mock: &mut MockGitExecutor, entries: &'static str) {
+        mock.expect_run_command()
+            .withf(|_, args: &[String]| args == ["ls-files", "-z", "-s", "-t"])
+            .times(1)
+            .returning(move |_, _| Ok(entries.to_string()));
+    }
+
+    /// `ls-files -s -t` entry of gitlink `sub`
+    const SUB_GITLINK: &str = "H 160000 1111111111111111111111111111111111111111 0\tsub\0";
+
     /// No `--diff-filter`: deletions are listed too, told apart on disk
     #[test]
     fn get_changed_files_lists_every_change_type() {
@@ -1160,9 +1351,10 @@ mod tests {
             .times(1)
             .returning(|_, _| Ok("c.rs\0rm.rs\0".to_string()));
         mock.expect_run_command()
-            .withf(|_, args: &[String]| args[0] == "ls-files")
+            .withf(|_, args: &[String]| is_untracked(args))
             .times(1)
             .returning(|_, _| Ok(String::new()));
+        expect_index(&mut mock, "");
 
         let result = get_changed_files_with_executor(root.path(), "main", &mock).unwrap();
         assert_eq!(result.files, ["a.rs", "c.rs"]);
@@ -1344,9 +1536,10 @@ mod tests {
             .times(1)
             .returning(|_, _| Ok("a.rs\0sub\0gone.rs\0".to_string()));
         mock.expect_run_command()
-            .withf(|_, args: &[String]| args.iter().any(|a| a == "ls-files"))
+            .withf(|_, args: &[String]| is_untracked(args))
             .times(1)
             .returning(|_, _| Ok(String::new()));
+        expect_index(&mut mock, SUB_GITLINK);
 
         let result = get_changed_files_with_executor(root.path(), "main", &mock).unwrap();
         // Files kept in order; `gone.rs` is missing on disk: not a dir, deleted
@@ -1363,9 +1556,34 @@ mod tests {
             .withf(|_, args: &[String]| args.iter().any(|a| a == "--cached"))
             .times(1)
             .returning(|_, _| Ok(".gitmodules\0sub\0a.rs\0".to_string()));
+        expect_index(&mut mock, SUB_GITLINK);
 
         let result = get_staged_files_with_executor(root.path(), &mock).unwrap();
         assert_eq!(result.files, vec![".gitmodules", "a.rs"]);
+        assert!(result.deleted.is_empty());
+    }
+
+    /// The index read for a path that is no file on disk fails like the
+    /// listings: the error propagates
+    #[test]
+    fn get_changed_files_index_failure_propagates() {
+        let mut mock = mock_resolving();
+        mock.expect_run_command()
+            .withf(|_, args: &[String]| is_diff(args))
+            .times(2)
+            .returning(|_, _| Ok("gone.rs\0".to_string()));
+        mock.expect_run_command()
+            .withf(|_, args: &[String]| is_untracked(args))
+            .times(1)
+            .returning(|_, _| Ok(String::new()));
+        mock.expect_run_command()
+            .withf(|_, args: &[String]| args.iter().any(|a| a == "-s"))
+            .times(1)
+            .returning(|_, _| Err(anyhow::anyhow!("index unreadable")));
+
+        let root = root_with(&[]);
+        let err = get_changed_files_with_executor(root.path(), "main", &mock).unwrap_err();
+        assert_eq!(format!("{err:#}"), "index unreadable");
     }
 
     #[test]
@@ -1447,6 +1665,8 @@ mod tests {
             })
             .times(1)
             .returning(|_, _| Ok("a.rs\0src/b.rs\0gone.rs\0".to_string()));
+        // `gone.rs` is no file on disk: the index entries tell it apart
+        expect_index(&mut mock, "");
 
         let root = root_with(&["a.rs", "src/b.rs"]);
         let result = get_staged_files_with_executor(root.path(), &mock).unwrap();
