@@ -105,14 +105,15 @@ pub async fn run_with_executor(
 }
 
 /// Run fix commands for all checks with fix_command defined, verifying
-/// passing ones against `verify` (see [`run_with_executor`]). `filtered`:
-/// `--only` / `--group` narrowed `config` (worded in the no-fix message).
+/// passing ones against `verify` (see [`run_with_executor`]).
+/// `filtered_out`: `--only` / `--group` left out every fix command of the
+/// loaded config (worded in the no-fix message).
 pub async fn run(
     config: CiConfig,
     changed_files: ChangedFiles,
     project_root: PathBuf,
     verify: Option<Vec<CheckToRun>>,
-    filtered: bool,
+    filtered_out: bool,
 ) -> Result<()> {
     cprintln!(
         "\x1b[1mFix Mode\x1b[0m - {} vs {}",
@@ -127,7 +128,7 @@ pub async fn run(
     if summary.fix_count == 0 {
         cprintln!(
             "\x1b[33m{}\x1b[0m",
-            no_fix_message(summary.fix_checks, filtered)
+            no_fix_message(summary.fix_checks, filtered_out)
         );
         return Ok(());
     }
@@ -141,11 +142,12 @@ pub async fn run(
     Ok(())
 }
 
-/// Why no fix command ran: the config (`filtered`: the checks `--only` /
-/// `--group` selected) has none, or none of its `fix_checks` checks with
-/// one had a changed file for its `{files}`
-fn no_fix_message(fix_checks: usize, filtered: bool) -> String {
-    match (fix_checks, filtered) {
+/// Why no fix command ran: the config has none (`filtered_out`: `--only` /
+/// `--group` left out the ones it has), or none of its `fix_checks` checks
+/// with one had a file for its `{files}` (no match, or only deleted /
+/// `files_filter`-dropped ones)
+fn no_fix_message(fix_checks: usize, filtered_out: bool) -> String {
+    match (fix_checks, filtered_out) {
         (0, false) => "No fix commands in config.".to_string(),
         (0, true) => "No fix commands in the selected checks.".to_string(),
         (n, _) => {
@@ -155,7 +157,7 @@ fn no_fix_message(fix_checks: usize, filtered: bool) -> String {
             };
             format!(
                 "No fix commands apply to the changed files \
-                 ({checks} with a fix command, none matched)."
+                 ({checks} with a fix command, no eligible files for {{files}})."
             )
         }
     }
@@ -211,7 +213,7 @@ fn resolve_check_fix(
 }
 
 /// Checks of `config` with a `fix_command`
-fn count_fix_checks(config: &CiConfig) -> usize {
+pub fn count_fix_checks(config: &CiConfig) -> usize {
     config
         .iter_checks()
         .filter(|(_, _, check)| check.fix_command.is_some())
@@ -650,17 +652,20 @@ mod tests {
         );
     }
 
-    /// #325: no fix ran because the config, or the `--only` / `--group`
-    /// selection, has no fix command
+    /// #325: no fix ran because the config has none, or `--only` /
+    /// `--group` left out the ones it has
     #[rstest::rstest]
     #[case::config(false, "No fix commands in config.")]
     #[case::selection(true, "No fix commands in the selected checks.")]
-    fn test_no_fix_message_without_fix_commands(#[case] filtered: bool, #[case] expected: &str) {
-        assert_eq!(no_fix_message(0, filtered), expected);
+    fn test_no_fix_message_without_fix_commands(
+        #[case] filtered_out: bool,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(no_fix_message(0, filtered_out), expected);
     }
 
     /// #325: no fix ran because none of the checks with one matched a
-    /// change; filtered or not, they are counted (singular for one)
+    /// file for `{files}`; filtered or not, they are counted (singular for one)
     #[rstest::rstest]
     #[case::one(1, false, "1 check")]
     #[case::one_filtered(1, true, "1 check")]
@@ -668,14 +673,14 @@ mod tests {
     #[case::many_filtered(2, true, "2 checks")]
     fn test_no_fix_message_none_matched(
         #[case] fix_checks: usize,
-        #[case] filtered: bool,
+        #[case] filtered_out: bool,
         #[case] checks: &str,
     ) {
         assert_eq!(
-            no_fix_message(fix_checks, filtered),
+            no_fix_message(fix_checks, filtered_out),
             format!(
                 "No fix commands apply to the changed files \
-                 ({checks} with a fix command, none matched)."
+                 ({checks} with a fix command, no eligible files for {{files}})."
             )
         );
     }

@@ -215,6 +215,7 @@ async fn run() -> Result<i32> {
 
     // --only / --group: narrow the config so every mode sees the same subset.
     // Unknown ids are a usage error (exit 2), like other bad flag values.
+    let had_fixes = fix::count_fix_checks(&config) > 0;
     if let Err(e) = filter::apply(&mut config, &cli.only, &cli.groups) {
         filter_error(e).exit();
     }
@@ -292,11 +293,12 @@ async fn run() -> Result<i32> {
     }
 
     // Run fix mode if requested; passing fixes are verified against the
-    // selected checks (a filter changes the no-fix message)
+    // selected checks (a filter that left out every fix command changes the
+    // no-fix message)
     if cli.fix {
         let verify = (!cli.no_verify).then_some(checks_to_run);
-        let filtered = filter_notice.is_some();
-        let fix = fix::run(config, changed_files, exec_root, verify, filtered);
+        let filtered_out = had_fixes && fix::count_fix_checks(&config) == 0;
+        let fix = fix::run(config, changed_files, exec_root, verify, filtered_out);
         return interruptible(succeeded(fix)).await;
     }
 
