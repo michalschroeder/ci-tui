@@ -74,8 +74,11 @@ pub struct OutputSink {
     filter_docker_warnings: bool,
     /// Copy of the chunks sent: (stdout, stderr), each kept to its last
     /// `.1` lines ([`append_output`])
-    capture: Option<(Arc<Mutex<(String, String)>>, usize)>,
+    capture: Option<(CapturedOutput, usize)>,
 }
+
+/// (stdout, stderr) chunks an [`OutputSink`] captured, shared with its clones
+type CapturedOutput = Arc<Mutex<(String, String)>>;
 
 impl OutputSink {
     /// Discard live output
