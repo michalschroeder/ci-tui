@@ -3049,6 +3049,7 @@ checks:
         #[rstest]
         #[case::unclosed_group(r"'class (Foo|{basename}Test'", "class (Foo|{basename}Test")]
         #[case::escaped_placeholder_brace(r"'\{basename}'", r"\{basename}")]
+        #[case::placeholder_in_class(r"'^[{basename}]$'", "^[{basename}]$")]
         fn invalid_regex_fails_load_naming_check_and_pattern(
             #[case] yaml: &str,
             #[case] pattern: &str,

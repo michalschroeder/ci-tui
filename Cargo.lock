@@ -347,6 +347,7 @@ dependencies = [
  "pretty_assertions",
  "ratatui",
  "regex",
+ "regex-syntax",
  "rstest",
  "rustix",
  "schemars",
