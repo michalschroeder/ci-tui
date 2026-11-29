@@ -63,13 +63,13 @@ checks: {}
 # notify: true
 ```
 
-**Quote anything that looks like a number, bool or null.** Every text field (names, commands, patterns, branches, services, paths, and each `env` value) takes only a YAML string, in `ci-tui.yaml` and `ci-tui.local.yaml` alike. Unquoted `8080`, `true`, `1.10` or `~` are a number, a bool or null to YAML, not text: write `PORT: "8080"`, `DEBUG: "true"`, `VERSION: "1.10"`, and `""` for an empty value. Quote look-alikes too (`"010"`, `"0o17"`, `"yes"`, `"on"`): YAML versions disagree on them (an editor checking against the [JSON Schema](#editor-autocomplete-json-schema) may read `010` as a number or `yes` / `on` as a bool and flag them). An unquoted number, bool or null fails startup and `ci-tui validate` (exit 2) naming the key and line:
+**Quote anything that looks like a number, bool or null.** Every text field (names, commands, patterns, branches, services, paths, and each `env` value) takes only a YAML string, in `ci-tui.yaml` and `ci-tui.local.yaml` alike. Unquoted `8080`, `true`, `1.10` or `~` are a number, a bool or null to YAML, not text: write `PORT: "8080"`, `DEBUG: "true"`, `VERSION: "1.10"`, and `""` for an empty value. Quote look-alikes too (`"010"`, `"0o17"`, `"1e400"`, `"yes"`, `"on"`): YAML versions disagree on them (an editor checking against the [JSON Schema](#editor-autocomplete-json-schema) may read `010` / `1e400` as a number or `yes` / `on` as a bool and flag them). ci-tui itself loads `010`, `1e400`, `yes` and `on` unquoted as their text, and values with an explicit standard tag (`!!binary ...`, `!!timestamp ...`) as the text after the tag; a custom tag (`!foo x`) fails. An unquoted number, bool or null fails startup and `ci-tui validate` (exit 2) naming the key and line:
 
 ```
 local.env.PORT: expected a string, found integer `8080`: quote the value as written at line 3 column 21
 ```
 
-Optional fields (`fix_command`, `color`, a check's `service`) still take `~` as unset.
+Optional fields (`fix_command`, `color`, a check's `service`) still take a null (`~`, empty, `!!null ""`) as unset; `"null"` / `"~"` quoted are text.
 
 ## Runner Mode
 

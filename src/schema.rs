@@ -154,38 +154,16 @@ mod tests {
     }
 
     impl StringPath {
-        /// Field the error must name: the last key (an item's list key);
-        /// `None` for a map value (named by the map key, e.g. `env.A`)
-        fn field(&self) -> Option<&str> {
-            match self.steps.last()? {
-                Step::AnyValue => None,
-                _ => self.steps.iter().rev().find_map(|step| match step {
-                    Step::Key(key) => Some(key.as_str()),
-                    _ => None,
-                }),
-            }
-        }
-
-        /// Why `load`, the load result of an integer at this path, is not
-        /// the strict rejection naming the field; `None` if it is
-        fn problem(&self, load: Result<(), String>) -> Option<String> {
+        /// Why `load`, the load result of an integer at `at` (one concrete
+        /// location of this path), is not the strict rejection naming `at`;
+        /// `None` if it is. A patterned string may fail on its text first.
+        fn problem(&self, at: &str, load: Result<(), String>) -> Option<String> {
             let error = match load {
                 Ok(()) => return Some("loaded".to_string()),
-                Err(_) if self.patterned => return None,
                 Err(error) => error,
             };
-            if !error.contains("expected a string") {
-                return Some(format!("not the strict error: {error}"));
-            }
-            let field = self.field()?;
-            let named = [
-                format!("{field}:"),
-                format!("{field}["),
-                format!("`{field}`"),
-            ]
-            .iter()
-            .any(|name| error.contains(name.as_str()));
-            (!named).then(|| format!("does not name `{field}`: {error}"))
+            let strict = error.contains(&format!("{at}: expected a string"));
+            (!strict && !self.patterned).then(|| format!("not the strict error naming it: {error}"))
         }
     }
 
@@ -231,25 +209,46 @@ mod tests {
         }
     }
 
-    /// Values at `steps` below `value` (existing keys only)
+    /// Values at `steps` below `value` (existing keys only), each with its
+    /// path as serde_yaml names it in errors (`a.b[1].c`), `at` being
+    /// `value`'s
     fn locations<'a>(
         value: &'a mut serde_yaml::Value,
         steps: &[Step],
-    ) -> Vec<&'a mut serde_yaml::Value> {
+        at: &str,
+    ) -> Vec<(String, &'a mut serde_yaml::Value)> {
         let Some((step, rest)) = steps.split_first() else {
-            return vec![value];
+            return vec![(at.to_string(), value)];
         };
-        let children: Vec<&mut serde_yaml::Value> = match (step, value) {
-            (Step::Key(key), serde_yaml::Value::Mapping(map)) => {
-                map.get_mut(key.as_str()).into_iter().collect()
+        let key_path = |key: &str| {
+            if at.is_empty() {
+                key.to_string()
+            } else {
+                format!("{at}.{key}")
             }
-            (Step::AnyValue, serde_yaml::Value::Mapping(map)) => map.values_mut().collect(),
-            (Step::AnyItem, serde_yaml::Value::Sequence(items)) => items.iter_mut().collect(),
+        };
+        let children: Vec<(String, &mut serde_yaml::Value)> = match (step, value) {
+            (Step::Key(key), serde_yaml::Value::Mapping(map)) => {
+                let child = map.get_mut(key.as_str());
+                child
+                    .map(|child| (key_path(key), child))
+                    .into_iter()
+                    .collect()
+            }
+            (Step::AnyValue, serde_yaml::Value::Mapping(map)) => map
+                .iter_mut()
+                .map(|(key, child)| (key_path(key.as_str().expect("string keys")), child))
+                .collect(),
+            (Step::AnyItem, serde_yaml::Value::Sequence(items)) => items
+                .iter_mut()
+                .enumerate()
+                .map(|(i, child)| (format!("{at}[{i}]"), child))
+                .collect(),
             _ => Vec::new(),
         };
         children
             .into_iter()
-            .flat_map(|child| locations(child, rest))
+            .flat_map(|(path, child)| locations(child, rest, &path))
             .collect()
     }
 
@@ -291,14 +290,21 @@ checks:
          git: {base_branch: main, fallback_branch: HEAD~1}\nfile_patterns: {}\nchecks: {}\n",
     ];
 
-    /// `path` set to an integer in the first of [`FULL_CONFIGS`] that has it
-    fn with_integer_at(path: &StringPath) -> Option<String> {
-        FULL_CONFIGS.iter().find_map(|yaml| {
-            let mut config: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
-            let mut found = locations(&mut config, &path.steps);
-            found.iter_mut().for_each(|value| **value = 42.into());
-            (!found.is_empty()).then(|| serde_yaml::to_string(&config).unwrap())
-        })
+    /// For each location of `path` in [`FULL_CONFIGS`]: that config with
+    /// only that value set to an integer, and the location
+    fn with_integer_at(path: &StringPath) -> Vec<(String, String)> {
+        let mut inputs = Vec::new();
+        for yaml in FULL_CONFIGS {
+            let config: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+            let count = locations(&mut config.clone(), &path.steps, "").len();
+            for i in 0..count {
+                let mut config = config.clone();
+                let (at, value) = locations(&mut config, &path.steps, "").swap_remove(i);
+                *value = 42.into();
+                inputs.push((at, serde_yaml::to_string(&config).unwrap()));
+            }
+        }
+        inputs
     }
 
     /// #338: every string the schema types rejects a non-string scalar at
@@ -331,16 +337,18 @@ checks:
         }
         let mut accepted = Vec::new();
         for path in &paths {
-            let Some(yaml) = with_integer_at(path) else {
+            let inputs = with_integer_at(path);
+            if inputs.is_empty() {
                 accepted.push(format!("{path}: in no FULL_CONFIGS entry, add it"));
-                continue;
-            };
-            assert!(
-                !schema_errors(&yaml).is_empty(),
-                "schema accepted {path}:\n{yaml}"
-            );
-            if let Some(problem) = path.problem(load_config_accepts(&yaml)) {
-                accepted.push(format!("{path}: {problem}"));
+            }
+            for (at, yaml) in inputs {
+                assert!(
+                    !schema_errors(&yaml).is_empty(),
+                    "schema accepted {at}:\n{yaml}"
+                );
+                if let Some(problem) = path.problem(&at, load_config_accepts(&yaml)) {
+                    accepted.push(format!("{at} ({path}): {problem}"));
+                }
             }
         }
         assert!(

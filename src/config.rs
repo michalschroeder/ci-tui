@@ -180,35 +180,50 @@ fn apply_default_timeout(checks: &mut IndexMap<String, GroupConfig>, default: Du
     }
 }
 
-/// String config values (#338): only a YAML string is accepted (quoted, or a
-/// plain scalar serde_yaml reads as text, like `yes` or `010`, which other
-/// YAML tools may read as bool / int: docs say to quote), not the text of a number,
-/// bool or null, so loading agrees with the schema (`type: string`) and the
-/// value never depends on how a scalar re-serializes (`1.10` → `1.1`, #311).
-/// Every string field and env value goes through here (`deserialize_with`
-/// helpers, [`EnvEntries`]); a schema test checks each one.
-/// Map keys are left as they are (#311, #318).
+/// String config values (#338): only a YAML string is accepted, not the text
+/// of a number, bool or null, so loading agrees with the schema (`type:
+/// string`) and the value never depends on how a scalar re-serializes
+/// (`1.10` → `1.1`, #311). Every string field and env value goes through
+/// here (`deserialize_with` helpers, [`EnvEntries`]); a schema test checks
+/// each one. Map keys are left as they are (#311, #318).
+///
+/// "String" is what serde_yaml hands over as one, so a few scalars other
+/// YAML tools type differently load as their text: `010` and `1e400`
+/// (serde_yaml's int / finite-float rules) and explicitly tagged ones such
+/// as `!!binary` / `!!timestamp` (a visitor never sees the tag); custom
+/// `!tags` fail. Docs say to quote such values.
 //
-// Alternative: a lenient exception for env values (`CI: 1`); rejected, the
-// schema says string and the text would differ after a local-file merge.
+// Alternatives: a lenient exception for env values (`CI: 1`); rejected, the
+// schema says string. A second YAML parser to see scalar styles and tags
+// (rejecting `010`, `!!binary`); rejected, a whole parser for values nobody
+// writes unquoted by mistake, and the text loaded is the text written.
 mod strict {
     use serde::de::{self, Deserialize, Deserializer, Visitor};
     use std::fmt;
 
     /// A string-only config value
-    #[derive(PartialEq, serde::Serialize)]
-    #[serde(transparent)]
     pub(super) struct Str(pub(super) String);
 
     impl<'de> Deserialize<'de> for Str {
         fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            deserializer.deserialize_any(StrVisitor).map(Str)
+            let text = deserializer.deserialize_any(StrVisitor { nullable: false })?;
+            text.map(Str).ok_or_else(null_found)
         }
     }
 
-    /// Accepts strings; a number / bool / null fails with a hint to quote
-    /// (not the value to write: YAML already rewrote `0o17` to `15`)
-    struct StrVisitor;
+    /// Error for a null where a string is required
+    fn null_found<E: de::Error>() -> E {
+        E::custom("expected a string, found null: quote the value (\"\" for an empty one)")
+    }
+
+    /// A string, or `None` for a null in any form (`~`, empty, `!!null
+    /// "null"`) if `nullable`; anything else fails with a hint to quote
+    /// (not the value to write: YAML already rewrote `0o17` to `15`).
+    /// Errors are raised here, inside the value, so serde_yaml names its
+    /// path (`docker.service`), not its parent's.
+    struct StrVisitor {
+        nullable: bool,
+    }
 
     /// Error for a non-string scalar, `found` describing it
     fn not_text<E: de::Error>(found: fmt::Arguments) -> E {
@@ -218,45 +233,43 @@ mod strict {
     }
 
     impl Visitor<'_> for StrVisitor {
-        type Value = String;
+        type Value = Option<String>;
 
         fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
             f.write_str("a string")
         }
 
-        fn visit_str<E: de::Error>(self, v: &str) -> Result<String, E> {
-            Ok(v.to_owned())
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(v.to_owned()))
         }
 
-        fn visit_bool<E: de::Error>(self, v: bool) -> Result<String, E> {
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            self.nullable.then_some(None).ok_or_else(null_found)
+        }
+
+        fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
             Err(not_text(format_args!("boolean `{v}`")))
         }
 
-        fn visit_i64<E: de::Error>(self, v: i64) -> Result<String, E> {
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
             Err(not_text(format_args!("integer `{v}`")))
         }
 
-        fn visit_u64<E: de::Error>(self, v: u64) -> Result<String, E> {
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
             Err(not_text(format_args!("integer `{v}`")))
         }
 
         // serde_yaml: integers past the 64-bit range
-        fn visit_i128<E: de::Error>(self, v: i128) -> Result<String, E> {
+        fn visit_i128<E: de::Error>(self, v: i128) -> Result<Self::Value, E> {
             Err(not_text(format_args!("integer `{v}`")))
         }
 
-        fn visit_u128<E: de::Error>(self, v: u128) -> Result<String, E> {
+        fn visit_u128<E: de::Error>(self, v: u128) -> Result<Self::Value, E> {
             Err(not_text(format_args!("integer `{v}`")))
         }
 
-        fn visit_f64<E: de::Error>(self, v: f64) -> Result<String, E> {
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
             Err(not_text(format_args!("number `{v}`")))
-        }
-
-        fn visit_unit<E: de::Error>(self) -> Result<String, E> {
-            Err(E::custom(
-                "expected a string, found null: quote the value (\"\" for an empty one)",
-            ))
         }
     }
 
@@ -265,13 +278,15 @@ mod strict {
         Str::deserialize(d).map(|s| s.0)
     }
 
-    /// An optional string field: `~` / empty is `None`
+    /// An optional string field: a null is `None`. Resolved by the visitor,
+    /// not `Option`: serde_yaml's `deserialize_option` goes by the scalar's
+    /// style, so `!!null "null"` would reach it as `Some`.
     pub(super) fn option<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-        Ok(Option::<Str>::deserialize(d)?.map(|s| s.0))
+        d.deserialize_any(StrVisitor { nullable: true })
     }
 
     /// A key that may be left out (`None`, with `#[serde(default)]`); a
-    /// value is `Some`, `~` rejected like any non-string
+    /// value is `Some`, a null rejected like any non-string
     pub(super) fn some<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
         string(d).map(Some)
     }
@@ -282,35 +297,6 @@ mod strict {
             .into_iter()
             .map(|s| s.0)
             .collect())
-    }
-
-    // Fields of the tagged `TestDiscoveryStrategy`: serde buffers the enum,
-    // so serde_yaml's error path stops at `strategies`; these errors name
-    // the field (`` `pattern`: expected a string ... ``), as `timeout` does.
-
-    /// `result` with its error prefixed by `` `field`: ``
-    fn named<T, E: de::Error>(field: &str, result: Result<T, E>) -> Result<T, E> {
-        result.map_err(|e| E::custom(format_args!("`{field}`: {e}")))
-    }
-
-    /// `grep_search.pattern`
-    pub(super) fn pattern<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-        named("pattern", string(d))
-    }
-
-    /// `grep_search.search_dirs`
-    pub(super) fn search_dirs<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
-        named("search_dirs", vec(d))
-    }
-
-    /// `path_mapping.rules[].source`
-    pub(super) fn source<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-        named("source", string(d))
-    }
-
-    /// `path_mapping.rules[].tests`
-    pub(super) fn tests<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
-        named("tests", vec(d))
     }
 }
 
@@ -1056,7 +1042,10 @@ pub struct TestDiscoveryConfig {
 }
 
 /// Strategy for discovering related test files
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+//
+// The schema is derived from this enum (tagged by `type`); loading goes
+// through [`RawStrategy`].
+#[derive(Debug, Clone, JsonSchema)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum TestDiscoveryStrategy {
     /// Map source paths to test paths by pattern
@@ -1066,14 +1055,114 @@ pub enum TestDiscoveryStrategy {
     #[serde(rename = "grep_search")]
     GrepSearch {
         /// Directories to search in
-        #[serde(deserialize_with = "strict::search_dirs")]
         search_dirs: Vec<String>,
         /// Rust regex matched per line (`^` / `$` per line), with placeholders
         /// {basename}, {filename}, {extension}, {dirname}, {path}; each value is
         /// inserted as an escaped literal group `(?-x:...)`. Validated at load.
-        #[serde(deserialize_with = "strict::pattern")]
         pattern: String,
     },
+}
+
+impl<'de> Deserialize<'de> for TestDiscoveryStrategy {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(StrategyVisitor)
+    }
+}
+
+/// Reads a strategy's mapping as a [`RawStrategy`] and checks it by `type`,
+/// all inside the visit: serde_yaml puts the strategy's path and line
+/// (`strategies[1]`) only on errors raised there
+struct StrategyVisitor;
+
+impl<'de> serde::de::Visitor<'de> for StrategyVisitor {
+    type Value = TestDiscoveryStrategy;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a test discovery strategy")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        let map = serde::de::value::MapAccessDeserializer::new(map);
+        RawStrategy::deserialize(map)?.into_strategy()
+    }
+}
+
+impl RawStrategy {
+    /// The strategy `type` names; error on a key of the other type or a
+    /// missing one (serde's wording, as the derived enum had)
+    fn into_strategy<E: serde::de::Error>(self) -> Result<TestDiscoveryStrategy, E> {
+        match self.kind {
+            StrategyKind::PathMapping => {
+                let stray = [
+                    ("search_dirs", self.search_dirs.is_some()),
+                    ("pattern", self.pattern.is_some()),
+                ];
+                reject_stray(&stray, &["type", "rules"])?;
+                Ok(TestDiscoveryStrategy::PathMapping {
+                    rules: required(self.rules, "rules")?,
+                })
+            }
+            StrategyKind::GrepSearch => {
+                let stray = [("rules", self.rules.is_some())];
+                reject_stray(&stray, &["type", "search_dirs", "pattern"])?;
+                Ok(TestDiscoveryStrategy::GrepSearch {
+                    search_dirs: required(self.search_dirs, "search_dirs")?,
+                    pattern: required(self.pattern, "pattern")?,
+                })
+            }
+        }
+    }
+}
+
+/// Unknown-field error for the first of `keys` that is set
+fn reject_stray<E: serde::de::Error>(
+    keys: &[(&'static str, bool)],
+    allowed: &'static [&'static str],
+) -> Result<(), E> {
+    match keys.iter().find(|(_, set)| *set) {
+        Some((key, _)) => Err(E::unknown_field(key, allowed)),
+        None => Ok(()),
+    }
+}
+
+/// `value`, or a missing-field error for `field`
+fn required<T, E: serde::de::Error>(value: Option<T>, field: &'static str) -> Result<T, E> {
+    value.ok_or_else(|| E::missing_field(field))
+}
+
+/// On-disk shape of a [`TestDiscoveryStrategy`]: every key of both types,
+/// checked against `type` after parsing. A plain struct, so serde_yaml keeps
+/// the path and line of an error inside it (`strategies[1].rules[0].tests[1]`)
+//
+// Alternative: derive `Deserialize` on the tagged enum; rejected, serde
+// buffers an internally tagged enum, so errors inside lose their location
+// (serde_yaml reports the `strategies` list, or the first strategy's line).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStrategy {
+    #[serde(rename = "type")]
+    kind: StrategyKind,
+    #[serde(default)]
+    rules: Option<Vec<PathMappingRule>>,
+    #[serde(default, deserialize_with = "some_strings")]
+    search_dirs: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "strict::some")]
+    pattern: Option<String>,
+}
+
+/// `type:` of a [`RawStrategy`]
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StrategyKind {
+    PathMapping,
+    GrepSearch,
+}
+
+/// [`strict::vec`] for a key that may be left out
+fn some_strings<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    strict::vec(deserializer).map(Some)
 }
 
 /// Rule for mapping source paths to test paths
@@ -1081,10 +1170,10 @@ pub enum TestDiscoveryStrategy {
 #[serde(deny_unknown_fields)]
 pub struct PathMappingRule {
     /// Source file pattern with {path} placeholder (e.g., "src/{path}.php")
-    #[serde(deserialize_with = "strict::source")]
+    #[serde(deserialize_with = "strict::string")]
     pub source: String,
     /// Test file patterns with {path} placeholder (e.g., "tests/{path}Test.php")
-    #[serde(deserialize_with = "strict::tests")]
+    #[serde(deserialize_with = "strict::vec")]
     pub tests: Vec<String>,
 }
 
@@ -4447,36 +4536,106 @@ checks:
             BASE.replace("        env: {C: c}\n", &triggers)
         }
 
-        /// Strategies are a tagged enum serde buffers: serde_yaml's path ends
-        /// at `strategies`, so the error names the field itself
+        /// Strategy fields are named by their full path, as anywhere else
         #[rstest]
         #[case::grep_pattern(
             "{type: grep_search, search_dirs: [t], pattern: 123}",
-            "`pattern`",
+            "[0].pattern",
             "integer `123`"
         )]
+        #[case::grep_pattern_past_u64(
+            "{type: grep_search, search_dirs: [t], pattern: 123456789012345678901}",
+            "[0].pattern",
+            "integer `123456789012345678901`"
+        )]
         #[case::grep_search_dirs(
-            "{type: grep_search, search_dirs: [1], pattern: x}",
-            "`search_dirs`",
+            "{type: grep_search, search_dirs: [t, 1], pattern: x}",
+            "[0].search_dirs[1]",
             "integer `1`"
         )]
         #[case::mapping_source(
             "{type: path_mapping, rules: [{source: 1.5, tests: [t]}]}",
-            "`source`",
+            "[0].rules[0].source",
             "number `1.5`"
         )]
-        #[case::mapping_tests(
-            "{type: path_mapping, rules: [{source: s, tests: [true]}]}",
-            "`tests`",
-            "boolean `true`"
-        )]
-        fn non_string_in_strategy_rejected_naming_field(
+        fn non_string_in_strategy_rejected_naming_path(
             #[case] strategy: &str,
-            #[case] field: &str,
+            #[case] at: &str,
             #[case] found: &str,
         ) {
-            let path = format!("checks.g.checks.c.triggers.test_discovery.strategies: {field}");
+            let path = format!("checks.g.checks.c.triggers.test_discovery.strategies{at}");
             assert_rejected(&with_strategy(strategy), None, &path, found);
+        }
+
+        /// Regression (#375 review): a bad value in a later strategy / rule
+        /// is reported at its own path and line, not the first strategy's
+        #[test]
+        fn non_string_in_later_strategy_reports_its_line() {
+            // Edge case: block style, so each value has its own line
+            let strategies = "{type: grep_search, search_dirs: [t], pattern: x}
+              - type: path_mapping
+                rules:
+                  - source: a
+                    tests: [a]
+                  - source: b
+                    tests:
+                      - b
+                      - true";
+            let yaml = with_strategy(strategies);
+            let line = yaml.lines().position(|l| l.ends_with("- true")).unwrap() + 1;
+            let path = "checks.g.checks.c.triggers.test_discovery.strategies[1].rules[1].tests[1]";
+            let msg = assert_rejected(&yaml, None, path, "boolean `true`");
+            assert!(
+                msg.contains(&format!(" at line {line} ")),
+                "line {line}: {msg}"
+            );
+        }
+
+        /// Guard: the per-type keys still apply to strategies
+        #[rstest]
+        #[case::missing_type("{rules: []}", "missing field `type`")]
+        #[case::unknown_type("{type: magic}", "unknown variant `magic`")]
+        #[case::mapping_without_rules("{type: path_mapping}", "missing field `rules`")]
+        #[case::grep_without_pattern(
+            "{type: grep_search, search_dirs: [t]}",
+            "missing field `pattern`"
+        )]
+        #[case::mapping_with_pattern(
+            "{type: path_mapping, rules: [], pattern: x}",
+            "unknown field `pattern`, expected `type` or `rules`"
+        )]
+        #[case::grep_with_rules(
+            "{type: grep_search, search_dirs: [t], pattern: x, rules: []}",
+            "unknown field `rules`"
+        )]
+        #[case::unknown_key("{type: path_mapping, rules: [], extra: 1}", "unknown field `extra`")]
+        fn strategy_shape_errors(#[case] strategy: &str, #[case] expected: &str) {
+            let err = load(&with_strategy(strategy), None).unwrap_err();
+            assert_eq!(crate::exit::code_for(&err), crate::exit::CONFIG_ERROR);
+            let msg = format!("{err:#}");
+            assert!(msg.contains(expected), "{expected}: {msg}");
+            assert!(msg.contains("strategies[0]"), "names the strategy: {msg}");
+        }
+
+        /// A null in any form unsets an optional field, decided by the value
+        /// (`!!null "null"` is null), not by the scalar being quoted
+        #[rstest]
+        #[case::tilde("~", None)]
+        #[case::empty("", None)]
+        #[case::tagged_null(r#"!!null "null""#, None)]
+        #[case::quoted_null(r#""null""#, Some("null"))]
+        #[case::tagged_str_tilde("!!str ~", Some("~"))]
+        fn optional_field_null_resolved_by_value(
+            #[case] value: &str,
+            #[case] expected: Option<&str>,
+        ) {
+            let yaml = BASE.replace(
+                "        command: check\n",
+                &format!("        command: check\n        fix_command: {value}\n"),
+            );
+            let config = load(&yaml, None).unwrap();
+            let check = &config.get_group("g").unwrap().checks["c"];
+            assert_eq!(check.fix_command.as_deref(), expected);
         }
 
         #[test]
@@ -4518,15 +4677,20 @@ checks:
             assert_eq!(env(&local.env), expected);
         }
 
-        /// Guard: `~` still unsets optional fields; plain scalars serde_yaml
-        /// reads as strings still load as written (loader behaviour, not a
-        /// recommendation: other YAML tools read `010` / `yes` / `on` as
-        /// int / bool, so the docs say to quote them)
+        /// Guard: `~` still unsets optional fields; scalars serde_yaml hands
+        /// over as strings load as written (loader behaviour, not a
+        /// recommendation: other YAML tools read `010` / `1e400` / `yes` /
+        /// `on` / `!!binary` as int / float / bool / binary, so the docs say
+        /// to quote them; see [`strict`])
         #[test]
         fn optional_null_unset_and_plain_text_scalars_load() {
             let yaml = BASE
                 .replace("{pattern: x}", "{pattern: x, color: ~}")
-                .replace("C: c", "A: yes, B: on, Z: 010, H: hello world")
+                .replace(
+                    "C: c",
+                    "A: yes, B: on, Z: 010, H: hello world, I: 1e400, \
+                     T: !!binary SGVsbG8=, D: !!timestamp 2026-11-29, S: !!str 42",
+                )
                 .replace(
                     "        command: check\n",
                     "        command: check\n        fix_command: ~\n        service: ~\n",
@@ -4541,10 +4705,23 @@ checks:
                 [
                     ("A", "yes"),
                     ("B", "on"),
+                    ("D", "2026-11-29"),
                     ("H", "hello world"),
+                    ("I", "1e400"),
+                    ("S", "42"),
+                    ("T", "SGVsbG8="),
                     ("Z", "010")
                 ]
             );
+        }
+
+        /// Guard: a custom tag is not a string (serde_yaml: an enum)
+        #[test]
+        fn custom_tag_rejected() {
+            let err = load(&BASE.replace("C: c", "C: !custom x"), None).unwrap_err();
+            assert_eq!(crate::exit::code_for(&err), crate::exit::CONFIG_ERROR);
+            let msg = format!("{err:#}");
+            assert!(msg.contains("checks.g.checks.c.env.C"), "{msg}");
         }
 
         /// Guard (keys are #311 / #318's): plain-scalar map keys load as text
