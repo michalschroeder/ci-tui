@@ -103,6 +103,7 @@ async fn selected_check_without_service_runs_in_docker_service() {
     let changed = ci_tui::git::ChangedFiles {
         files: vec!["a.rs".into()],
         base_ref: "main".into(),
+        ..Default::default()
     };
     let checks = ci_tui::checks::determine_checks(&config, &changed, Path::new("/app"));
     let mut mock = MockCommandExecutor::new();

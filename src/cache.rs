@@ -4,15 +4,19 @@
 //! Key per check ([`stamp_keys`], run by `select_checks`): check id +
 //! resolved command + content of its `{files}` (plus the changed source
 //! files behind its test discovery, so editing only the source re-runs its
-//! tests, and the `file_pattern` matches `files_filter` dropped, so editing
-//! only a fixture re-runs its tests) + hash of the config content (minus the
-//! UI-only `notify` key). Every file is read under the execution root, where
-//! all paths resolve: git lists changed files relative to it, `--files` are
-//! rewritten relative to it, test discovery finds tests there. Checks without
-//! concrete files (always-run, run-all, on-demand, skipped) or with a
-//! missing / unreadable file (e.g. a container-only path given to `--files`) get
-//! no key and are never cached. A pass is stored only if its key still
-//! matches when it finishes (files edited during the run are not cached).
+//! tests, the `file_pattern` matches `files_filter` dropped, so editing
+//! only a fixture re-runs its tests, and the deleted paths either trigger
+//! matches, so deleting a file re-runs its checks) + hash of the config
+//! content (minus the UI-only `notify` key). Every file is read under the
+//! execution root, where all paths resolve: git lists changed files relative
+//! to it, `--files` are rewritten relative to it, test discovery finds tests
+//! there. A deletion git listed ([`ChangedFiles::deleted`]) keys as a
+//! deletion marker while it stays absent. Checks without concrete
+//! files (always-run, run-all, on-demand, skipped; so a check only
+//! deletions triggered) or with another missing / unreadable file (e.g. a
+//! container-only path given to `--files`) get no key and are never cached.
+//! A pass is stored only if its key still matches when it finishes (files
+//! edited, deleted or restored during the run are not cached).
 //!
 //! Only these inputs count: edits elsewhere (`Cargo.toml`, unchanged files
 //! the changed ones use, a new base ref, the docker image, env) do not
@@ -31,9 +35,9 @@
 //! runs): no extra dependency. A toolchain changing the algorithm only costs
 //! one cache miss per check; 64 bits make a false hit negligible.
 
-use crate::checks::{keeps, match_file_pattern, CheckToRun};
+use crate::checks::CheckToRun;
 use crate::config::CiConfig;
-use crate::git::ChangedFiles;
+use crate::git::{is_absent, ChangedFiles};
 use crate::runner::{CheckResult, CheckStatus};
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
@@ -54,19 +58,31 @@ const LOCK_FILE: &str = "results.lock";
 pub struct CacheKey {
     /// Hash of all inputs; stored for a pass
     value: u64,
-    /// Input files, resolved: the check's files, then its other changed
-    /// trigger files ([`trigger_sources`])
+    /// Input files, resolved ([`input_paths`])
     inputs: Vec<PathBuf>,
     /// Config file hash the value covers
     config_hash: u64,
 }
 
 impl CacheKey {
-    /// True when `check`'s inputs still hash to this key (not edited since
-    /// it was stamped, e.g. while the check ran)
+    /// True when `check`'s inputs still hash to this key (not edited,
+    /// deleted or re-created since it was stamped, e.g. while the check
+    /// ran). A key exists only when every input was readable or a listed
+    /// deletion, so any absent input now hashes as deleted: it mismatches a
+    /// file deleted since, and a re-created deletion's content mismatches.
     fn still_matches(&self, check: &CheckToRun) -> bool {
-        key_value(check, &self.inputs, self.config_hash, file_hash) == Some(self.value)
+        let hash = |path: &Path| input_hash(path, true);
+        key_value(check, &self.inputs, self.config_hash, hash) == Some(self.value)
     }
+}
+
+/// What an input file contributes to a key
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum InputHash {
+    /// Content hash
+    Content(u64),
+    /// A deletion git listed, still absent: keys on the deletion itself
+    Deleted,
 }
 
 /// Stable hash of `bytes`
@@ -77,22 +93,28 @@ pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
 }
 
 /// Set every check's [`CheckToRun::cache_key`] from the current contents of
-/// its files under `exec_root` (each file read once; see the module doc).
-/// Reads files: blocking.
+/// its files under `exec_root` (each file read once; see the module doc),
+/// the deletions `changed_files` lists keyed as deleted. Reads files:
+/// blocking.
 pub(crate) fn stamp_keys(
     checks: &mut [CheckToRun],
     config: &CiConfig,
     changed_files: &ChangedFiles,
     exec_root: &Path,
 ) {
-    let mut hashes: HashMap<PathBuf, Option<u64>> = HashMap::new();
+    let deleted: HashSet<PathBuf> = changed_files
+        .deleted
+        .iter()
+        .map(|path| exec_root.join(path))
+        .collect();
+    let mut hashes: HashMap<PathBuf, Option<InputHash>> = HashMap::new();
     let mut hashed = |path: &Path| {
         *hashes
             .entry(path.to_path_buf())
-            .or_insert_with(|| file_hash(path))
+            .or_insert_with(|| input_hash(path, deleted.contains(path)))
     };
     for check in checks {
-        let inputs = input_paths(check, config, changed_files, exec_root);
+        let inputs = input_paths(check, exec_root);
         let config_hash = config.source_hash;
         check.cache_key =
             key_value(check, &inputs, config_hash, &mut hashed).map(|value| CacheKey {
@@ -104,86 +126,58 @@ pub(crate) fn stamp_keys(
 }
 
 /// Input files `check`'s key covers, under `exec_root`: its files (changed
-/// ones and discovered tests), then its other changed trigger files
-/// ([`trigger_sources`]). Also what `--watch` snapshots at a run start,
-/// `changed_files` being the list `check` was selected from
-/// ([`crate::ui::app::App::queue_watch`]).
-pub(crate) fn input_paths(
-    check: &CheckToRun,
-    config: &CiConfig,
-    changed_files: &ChangedFiles,
-    exec_root: &Path,
-) -> Vec<PathBuf> {
-    let sources = trigger_sources(config, changed_files, check);
-    let files = check.files.paths().iter().map(String::as_str);
-    files
-        .chain(sources)
-        .map(|path| exec_root.join(path))
-        .collect()
+/// ones and discovered tests), then its other trigger inputs
+/// ([`CheckToRun::trigger_inputs`]: discovery sources, matches
+/// `files_filter` dropped, deletions). Also what `--watch` snapshots at a
+/// run start ([`crate::ui::app::App::queue_watch`]).
+pub(crate) fn input_paths(check: &CheckToRun, exec_root: &Path) -> Vec<PathBuf> {
+    let files = check.files.paths().iter().chain(&check.trigger_inputs);
+    files.map(|path| exec_root.join(path)).collect()
 }
 
 /// The files of the list `check` was selected from (for `--watch`, a batch
-/// of saves) that are its inputs: a file it never reads must not keep a
-/// covered save from being dropped. Compared resolved under `exec_root`
-/// ([`input_paths`]). All of them when none is: a check without triggers
-/// has no inputs.
-pub(crate) fn saved_inputs(check: &CheckToRun, config: &CiConfig, exec_root: &Path) -> Vec<String> {
+/// of saves; deletions too) that are its inputs: a file it never reads must
+/// not keep a covered save from being dropped. Compared resolved under
+/// `exec_root` ([`input_paths`]). All of them when none is: a check without
+/// triggers has no inputs.
+pub(crate) fn saved_inputs(check: &CheckToRun, exec_root: &Path) -> Vec<String> {
     let selected_from = check.selected_from.as_ref();
-    let inputs: HashSet<PathBuf> = input_paths(check, config, selected_from, exec_root)
-        .into_iter()
-        .collect();
+    let inputs: HashSet<PathBuf> = input_paths(check, exec_root).into_iter().collect();
     let is_input = |file: &&String| inputs.contains(&exec_root.join(file));
-    let saved = selected_from.files.iter();
-    let kept: Vec<String> = saved.filter(is_input).cloned().collect();
+    let saved = || selected_from.files.iter().chain(&selected_from.deleted);
+    let kept: Vec<String> = saved().filter(is_input).cloned().collect();
     match kept.is_empty() {
-        true => selected_from.files.clone(),
+        true => saved().cloned().collect(),
         false => kept,
     }
 }
 
-/// Changed files behind the check's triggers that are not in its `{files}`:
-/// `test_discovery.source_pattern` matches, then `file_pattern` matches
-/// `files_filter` dropped (deduplicated)
-fn trigger_sources<'a>(
-    config: &CiConfig,
-    changed_files: &'a ChangedFiles,
-    check: &CheckToRun,
-) -> Vec<&'a str> {
-    let Some(triggers) = &check.definition.triggers else {
-        return Vec::new();
-    };
-    let matches = |key: &str| match_file_pattern(config, changed_files, key);
-    let mut sources: Vec<&str> = triggers
-        .test_discovery
-        .iter()
-        .flat_map(|d| matches(&d.source_pattern))
-        .collect();
-    let filter = triggers.files_filter.as_ref();
-    let dropped: Vec<&str> = triggers
-        .file_pattern
-        .iter()
-        .flat_map(|key| matches(key))
-        .filter(|f| !keeps(filter, f) && !sources.contains(f))
-        .collect();
-    sources.extend(dropped);
-    sources
-}
-
 /// Content hash of `path`; `None` when missing or unreadable (directory,
-/// permissions): a path that does not resolve here must not key on a
-/// constant (changed files are never deleted ones: git detection skips
-/// deletions)
+/// permissions)
 pub(crate) fn file_hash(path: &Path) -> Option<u64> {
     std::fs::read(path).ok().map(|bytes| hash_bytes(&bytes))
 }
 
-/// Key value of `check` with `file_hash` per input file; `None` without
+/// Key contribution of input `path`: its content, else
+/// [`InputHash::Deleted`] for a `deletion` (git listed it) still absent
+/// ([`crate::git::is_absent`]). `None` otherwise: a missing input git did
+/// not list as deleted (e.g. a container-only path given to `--files`) or
+/// an unreadable one must not key on a constant.
+fn input_hash(path: &Path, deletion: bool) -> Option<InputHash> {
+    match file_hash(path) {
+        Some(hash) => Some(InputHash::Content(hash)),
+        None if deletion && is_absent(path) => Some(InputHash::Deleted),
+        None => None,
+    }
+}
+
+/// Key value of `check` with `hash` per input file; `None` without
 /// concrete files or with an unhashable input
 fn key_value(
     check: &CheckToRun,
     inputs: &[PathBuf],
     config_hash: u64,
-    mut file_hash: impl FnMut(&Path) -> Option<u64>,
+    mut hash: impl FnMut(&Path) -> Option<InputHash>,
 ) -> Option<u64> {
     if check.files.paths().is_empty() {
         return None;
@@ -191,7 +185,7 @@ fn key_value(
     let mut hasher = DefaultHasher::new();
     (check.id(), &check.resolved_command, config_hash).hash(&mut hasher);
     for path in inputs {
-        (path, file_hash(path)?).hash(&mut hasher);
+        (path, hash(path)?).hash(&mut hasher);
     }
     Some(hasher.finish())
 }
@@ -369,6 +363,7 @@ mod tests {
             resolved_command: command.into(),
             resolved_fix_command: None,
             cache_key: None,
+            trigger_inputs: Vec::new(),
             selected_from: Default::default(),
         }
     }
@@ -393,14 +388,23 @@ mod tests {
             .collect()
     }
 
-    /// Key value of `c` with `sources` and config hash `config`, files under `root`
-    fn key(c: &CheckToRun, sources: &[&str], config: u64, root: &Path) -> Option<u64> {
-        key_value(c, &inputs(c, sources, root), config, file_hash)
+    /// Key value of `c` with `sources`, the `deleted` paths git listed and
+    /// config hash `config`, files under `root`
+    fn key(
+        c: &CheckToRun,
+        sources: &[&str],
+        deleted: &[&str],
+        config: u64,
+        root: &Path,
+    ) -> Option<u64> {
+        let deleted: HashSet<PathBuf> = deleted.iter().map(|p| root.join(p)).collect();
+        let hash = |path: &Path| input_hash(path, deleted.contains(path));
+        key_value(c, &inputs(c, sources, root), config, hash)
     }
 
     fn keyed(id: &str, command: &str, root: &Path) -> CheckToRun {
         let mut c = check(id, command, files(&["a.rs"]));
-        c.cache_key = key(&c, &[], 1, root).map(|value| CacheKey {
+        c.cache_key = key(&c, &[], &[], 1, root).map(|value| CacheKey {
             value,
             inputs: inputs(&c, &[], root),
             config_hash: 1,
@@ -423,15 +427,20 @@ mod tests {
     fn key_is_stable_for_identical_inputs() {
         let dir = root();
         let c = check("lint", "lint a.rs", files(&["a.rs"]));
-        assert!(key(&c, &[], 1, dir.path()).is_some());
-        assert_eq!(key(&c, &[], 1, dir.path()), key(&c, &[], 1, dir.path()));
+        assert!(key(&c, &[], &[], 1, dir.path()).is_some());
+        assert_eq!(
+            key(&c, &[], &[], 1, dir.path()),
+            key(&c, &[], &[], 1, dir.path())
+        );
     }
 
     #[test]
     fn key_changes_with_each_component() {
         let dir = root();
         let base = check("lint", "lint a.rs", files(&["a.rs"]));
-        let k = |c: &CheckToRun, sources: &[&str], config: u64| key(c, sources, config, dir.path());
+        let k = |c: &CheckToRun, sources: &[&str], config: u64| {
+            key(c, sources, &[], config, dir.path())
+        };
         let original = k(&base, &[], 1);
 
         let other_id = check("other", "lint a.rs", files(&["a.rs"]));
@@ -457,7 +466,7 @@ mod tests {
     #[case::skipped(CheckFiles::SkippedNoMatch)]
     fn no_key_without_concrete_files(#[case] files: CheckFiles) {
         let dir = root();
-        assert_eq!(key(&check("c", "c", files), &[], 1, dir.path()), None);
+        assert_eq!(key(&check("c", "c", files), &[], &[], 1, dir.path()), None);
     }
 
     // Edge case: a directory (e.g. a submodule path) cannot be read as a
@@ -470,7 +479,52 @@ mod tests {
         let dir = root();
         std::fs::create_dir(dir.path().join("sub")).unwrap();
         let c = check("lint", "lint", files(&["a.rs", path]));
-        assert_eq!(key(&c, &[], 1, dir.path()), None);
+        assert_eq!(key(&c, &[], &[], 1, dir.path()), None);
+    }
+
+    /// A deletion git listed keys on the deletion: distinct from the file's
+    /// content and from its absence among the inputs
+    #[test]
+    fn listed_deletion_keys_as_deleted() {
+        let dir = root();
+        let c = check("lint", "lint", files(&["a.rs"]));
+        let deleted = key(&c, &["b.rs"], &["b.rs"], 1, dir.path());
+        assert!(deleted.is_some(), "a listed deletion is hashable");
+        assert_ne!(
+            deleted,
+            key(&c, &[], &[], 1, dir.path()),
+            "without the deletion"
+        );
+
+        std::fs::write(dir.path().join("b.rs"), "").unwrap();
+        let restored = key(&c, &["b.rs"], &["b.rs"], 1, dir.path());
+        assert!(restored.is_some());
+        assert_ne!(restored, deleted, "re-created: its content counts");
+    }
+
+    /// guard: a missing input git did not list as deleted (a container-only
+    /// `--files` path) gives no key, even next to listed deletions
+    #[test]
+    fn missing_input_not_listed_as_deleted_gives_no_key() {
+        let dir = root();
+        let c = check("lint", "lint", files(&["a.rs", "app/src/a.rs"]));
+        assert_eq!(key(&c, &["b.rs"], &["b.rs"], 1, dir.path()), None);
+    }
+
+    /// The key covers the deleted discovery sources; a pass is stored while
+    /// they stay deleted
+    #[test]
+    fn stamp_keys_covers_deletions() {
+        let (config, mut changed, dir) = discovery_setup();
+        changed.deleted = vec!["src/gone.rs".into()];
+        let checks = crate::checks::select_checks(&config, &changed, dir.path(), true).checks;
+        let key = checks[0].cache_key.clone().expect("keyed");
+        let gone = dir.path().join("src/gone.rs");
+        assert!(key.inputs.contains(&gone), "{key:?}");
+        assert!(key.still_matches(&checks[0]));
+
+        std::fs::write(&gone, "back").unwrap();
+        assert!(!key.still_matches(&checks[0]), "re-created during the run");
     }
 
     /// Config with a test-discovery check `unit` (`src/{path}.rs` ->
@@ -507,6 +561,7 @@ checks:
         let changed = ChangedFiles {
             files: vec!["src/a.rs".into()],
             base_ref: "main".into(),
+            ..Default::default()
         };
         (config, changed, dir)
     }
@@ -556,6 +611,7 @@ checks:
         let changed = ChangedFiles {
             files: vec!["tests/a_test.rs".into(), "tests/fixtures/case.rs".into()],
             base_ref: "main".into(),
+            ..Default::default()
         };
         let stamped = || {
             let checks = crate::checks::select_checks(&config, &changed, dir.path(), true).checks;

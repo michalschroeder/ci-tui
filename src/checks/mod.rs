@@ -20,9 +20,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 mod determine;
-pub(crate) use determine::{
-    keeps, match_file_pattern, process_check, DiscoveryOutcome, FilePatternEval, Selection,
-};
+pub(crate) use determine::{keeps, process_check, DiscoveryOutcome, FilePatternEval, Selection};
 
 /// File context for a check — concrete paths or an explicit no-files state.
 ///
@@ -33,8 +31,9 @@ pub enum CheckFiles {
     /// Concrete file paths that triggered the check (empty for always-run checks)
     Files(Vec<String>),
     /// Triggered check with nothing to run: no changed file matched its
-    /// file_pattern / source_pattern (or the pattern key is unknown), or
-    /// test discovery found no tests for a `{files}` command
+    /// file_pattern / source_pattern (or the pattern key is unknown), only
+    /// deletions or files `files_filter` dropped matched a `{files}`
+    /// command, or test discovery found no tests for a `{files}` command
     SkippedNoMatch,
     /// Check marked `on_demand: true`: waits for a manual trigger ('t' key),
     /// whatever its triggers matched; the trigger runs the full command
@@ -109,6 +108,12 @@ pub struct CheckToRun {
     /// Result cache key, set by [`select_checks`] when keyed; `None`
     /// otherwise and for checks without concrete files (never cached)
     pub cache_key: Option<crate::cache::CacheKey>,
+    /// Changed paths behind the triggers that are not in `{files}`, set at
+    /// selection ([`Selection::trigger_inputs`]): discovery sources, then
+    /// `file_pattern` matches `files_filter` dropped, then deleted matches
+    /// (deduplicated). The result cache keys on them, `--watch` snapshots
+    /// them ([`crate::cache::input_paths`]).
+    pub trigger_inputs: Vec<String>,
     /// The file list this check was selected from, set by [`select_checks`]:
     /// a later refresh of a sibling leaves it, like the check's resolved
     /// command. For `--watch` a batch's saved files
@@ -516,6 +521,7 @@ mod tests {
         ChangedFiles {
             files: files.into_iter().map(String::from).collect(),
             base_ref: "development".to_string(),
+            ..Default::default()
         }
     }
 
@@ -540,6 +546,7 @@ mod tests {
             resolved_command: command.to_string(),
             resolved_fix_command: None,
             cache_key: None,
+            trigger_inputs: Vec::new(),
             selected_from: Default::default(),
         }
     }

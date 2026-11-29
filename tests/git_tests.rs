@@ -20,6 +20,15 @@ use common::{
 use rstest::rstest;
 use std::path::Path;
 
+/// Exec root holding `files` (as git would list them: present on disk)
+fn root_with(files: &[&str]) -> tempfile::TempDir {
+    let root = tempfile::TempDir::new().unwrap();
+    for file in files {
+        write(root.path(), file, "");
+    }
+    root
+}
+
 // Module organization: group tests by function
 mod get_changed_files {
     use super::*;
@@ -28,7 +37,8 @@ mod get_changed_files {
     #[test]
     fn success_with_multiple_files() {
         let mock = mock_git_with_output("src/foo.rs\0src/bar.rs\0tests/test.rs\0");
-        let result = get_changed_files_with_executor(Path::new("/tmp"), "main", &mock).unwrap();
+        let root = root_with(&["src/foo.rs", "src/bar.rs", "tests/test.rs"]);
+        let result = get_changed_files_with_executor(root.path(), "main", &mock).unwrap();
 
         assert_eq!(result.files.len(), 3);
         assert!(result.files.contains(&"src/foo.rs".to_string()));
@@ -49,7 +59,8 @@ mod get_changed_files {
     #[test]
     fn skips_empty_entries() {
         let mock = mock_git_with_output("file1.rs\0\0file2.rs\0\0\0");
-        let result = get_changed_files_with_executor(Path::new("/tmp"), "main", &mock).unwrap();
+        let root = root_with(&["file1.rs", "file2.rs"]);
+        let result = get_changed_files_with_executor(root.path(), "main", &mock).unwrap();
 
         // Empty entries should be filtered out
         assert_eq!(result.files.len(), 2);
@@ -101,8 +112,9 @@ mod get_changed_files {
     fn various_base_refs(#[case] base_ref: &str, #[case] expected_files: Vec<&str>) {
         let output = expected_files.join("\0");
         let mock = mock_git_with_output(&output);
+        let root = root_with(&expected_files);
 
-        let result = get_changed_files_with_executor(Path::new("/tmp"), base_ref, &mock).unwrap();
+        let result = get_changed_files_with_executor(root.path(), base_ref, &mock).unwrap();
 
         assert_eq!(result.files.len(), expected_files.len());
         assert_eq!(result.base_ref, base_ref);
@@ -142,8 +154,8 @@ mod detect_changes {
             .times(2)
             .returning(|_, _| Ok(String::new()));
 
-        let result =
-            detect_changes_with_executor(Path::new("/tmp"), &master_config(), &mock).unwrap();
+        let root = root_with(&["file1.rs"]);
+        let result = detect_changes_with_executor(root.path(), &master_config(), &mock).unwrap();
 
         assert_eq!(result.files, vec!["file1.rs"]);
         assert_eq!(result.base_ref, "master");
@@ -172,8 +184,8 @@ mod detect_changes {
             .times(2)
             .returning(|_, _| Ok(String::new()));
 
-        let result =
-            detect_changes_with_executor(Path::new("/tmp"), &master_config(), &mock).unwrap();
+        let root = root_with(&["file2.rs"]);
+        let result = detect_changes_with_executor(root.path(), &master_config(), &mock).unwrap();
 
         assert_eq!(result.files, vec!["file2.rs"]);
         assert_eq!(result.base_ref, "HEAD~1");
@@ -258,7 +270,8 @@ mod detect_changes {
             fallback_branch: "HEAD~1".to_string(),
         };
 
-        let result = detect_changes_with_executor(Path::new("/tmp"), &config, &mock).unwrap();
+        let root = root_with(&["src/main.rs"]);
+        let result = detect_changes_with_executor(root.path(), &config, &mock).unwrap();
 
         assert_eq!(result.base_ref, "origin/development");
         assert_eq!(result.files, vec!["src/main.rs"]);
@@ -503,7 +516,7 @@ checks:
     }
 
     #[test]
-    fn deleted_files_are_not_reported() {
+    fn deleted_files_never_reach_files() {
         let tmp = base_repo(|dir| {
             for file in [
                 "src/gone.py",

@@ -111,6 +111,7 @@ fn only_does_not_force_untriggered_checks() {
     let changed = ChangedFiles {
         files: ids(&["src/A.php"]),
         base_ref: "main".to_string(),
+        ..Default::default()
     };
     let checks = determine_checks(&config, &changed, Path::new("."));
     assert_eq!(checks.len(), 1);

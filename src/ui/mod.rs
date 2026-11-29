@@ -559,9 +559,11 @@ impl Tasks {
 /// Run `check` after a git refresh (and its group's pre-commands with
 /// `setup`). `previous` is restored if the check no longer applies to the
 /// refreshed file list. With `auto_only` (`--watch`), a check the refresh
-/// leaves on-demand / skipped shows that instead of running. `None` when
-/// the check no longer applies (or no longer runs automatically with
-/// `auto_only`) or its setup failed (see [`TaskCtx::run_after_setup`])
+/// leaves on-demand / skipped shows that instead of running, and one that
+/// does not run automatically itself keeps `previous` when the refresh
+/// fails. `None` when the check no longer applies (or no longer runs
+/// automatically with `auto_only`) or its setup failed (see
+/// [`TaskCtx::run_after_setup`])
 async fn refresh_and_run(
     ctx: &TaskCtx,
     tx: &mpsc::Sender<TaskEvent>,
@@ -593,9 +595,14 @@ async fn refresh_and_run(
             }
             new_check
         }
-        // Git refresh failed - run with the existing check
+        // Git refresh failed - run with the existing check, unless that one
+        // does not run automatically (`--watch`: a deletion-only match)
         Err(message) => {
             let _ = tx.send(TaskEvent::GitRefreshFailed(message)).await;
+            if auto_only && check.decision() != Decision::Run {
+                let _ = tx.send(TaskEvent::UnrecordedResult(previous)).await;
+                return None;
+            }
             check
         }
     };
@@ -866,7 +873,8 @@ fn spawn_refreshed_run(
 /// Start the `--watch` re-runs queued in `app` ([`App::queue_watch`]) that
 /// can start, like 'r' (git refresh, then the check; recorded in the result
 /// cache). They run the check as the saves selected it, so a failed refresh
-/// runs that one, not the listed one (maybe on-demand / skipped). None
+/// runs that one, not the listed one (maybe on-demand / skipped); one the
+/// saves left skipped (only deletions matched) then keeps its result. None
 /// start while a fix or its verification runs ([`App::fixing`]). A check
 /// the runner still owes (pending, queued) stays queued through the
 /// runner's run, which this entry does not cancel (a later batch replaces
@@ -1182,8 +1190,8 @@ fn handle_retry_all(app: &mut App, tasks: &mut Tasks) -> Action {
                 // Refresh panicked - restart with no changed files
                 Err(e) => {
                     let changed_files = ChangedFiles {
-                        files: vec![],
                         base_ref,
+                        ..Default::default()
                     };
                     let mut selected = ctx.select(&changed_files, None);
                     selected.warnings.insert(0, git_refresh_failed(&e));
@@ -1995,6 +2003,7 @@ checks:
         let changed_files = ChangedFiles {
             files: vec!["src/Foo.php".to_string()],
             base_ref: "development".to_string(),
+            ..Default::default()
         };
         App::new(config.clone(), changed_files, checks, "main".to_string())
     }
@@ -2028,6 +2037,7 @@ checks:
             resolved_command: format!("{} src/Foo.php", id),
             resolved_fix_command: None,
             cache_key: None,
+            trigger_inputs: Vec::new(),
             selected_from: Default::default(),
         }
     }
@@ -2077,6 +2087,7 @@ checks:
         app.changed_files = ChangedFiles {
             files: vec!["src/Foo.php".to_string()],
             base_ref: "main".to_string(),
+            ..Default::default()
         };
         let (mut tasks, mut rx) = make_test_tasks(&config); // exec_root does not exist -> git fails
 
@@ -2112,6 +2123,7 @@ checks:
         ChangedFiles {
             files: vec!["src/Foo.php".to_string()],
             base_ref: crate::git::CLI_FILES_BASE_REF.to_string(),
+            ..Default::default()
         }
     }
 
@@ -2172,6 +2184,7 @@ checks:
         let previous = ChangedFiles {
             files: vec!["src/Foo.php".to_string()],
             base_ref: crate::git::STAGED_BASE_REF.to_string(),
+            ..Default::default()
         };
 
         let (changed_files, _) = tasks.ctx.refresh(previous, None).ok().unwrap();
@@ -2215,6 +2228,7 @@ checks:
             let previous = ChangedFiles {
                 files: vec![],
                 base_ref: base_ref.to_string(),
+                ..Default::default()
             };
             let (changed_files, _) = tasks.ctx.refresh(previous, None).ok().unwrap();
             changed_files.files
@@ -2250,6 +2264,7 @@ checks:
         let changed_files = ChangedFiles {
             files: vec!["src/Foo.php".to_string()],
             base_ref: "development".to_string(),
+            ..Default::default()
         };
         let checks = vec![make_test_check("php-lint", "fast")];
         let mut app = App::new(config, changed_files, checks, "main".to_string());
@@ -4101,6 +4116,7 @@ checks:
         let changed = ChangedFiles {
             files: vec![],
             base_ref: "development".to_string(),
+            ..Default::default()
         };
         new_app(&config, changed, &[], (root.path(), root.path()), &options)
     }
@@ -4753,6 +4769,7 @@ checks:
         let changed_files = ChangedFiles {
             files: files.iter().map(|f| f.to_string()).collect(),
             base_ref: crate::git::CLI_FILES_BASE_REF.to_string(),
+            ..Default::default()
         };
         let mut checks = select_checks(&config, &changed_files, dir, false).checks;
         checks.retain(keep);
@@ -5190,6 +5207,154 @@ checks:
         assert_eq!(app.run.watch_queue[0].saved, ["README.md", "a.php"]);
     }
 
+    /// Run `php-lint` (started after the app's selection), then remove
+    /// `a.php` from `dir` (if still there) and send its `--watch` batch
+    fn removal_after_run(app: &mut App, tasks: &mut Tasks, dir: &Path) {
+        owe(app, "php-lint", CheckStatus::Pending);
+        handle_message(app, started("php-lint"), tasks);
+        handle_message(app, finished("php-lint", CheckStatus::Passed), tasks);
+        let _ = std::fs::remove_file(dir.join("a.php"));
+        let config = app.config.clone();
+        handle_message(app, touched_with(&config, dir, &["a.php"]), tasks);
+    }
+
+    /// #270: removing a file the check's trigger matches re-runs it (its
+    /// full command: the deletion is never in `{files}`)
+    #[tokio::test]
+    async fn test_watch_removal_reruns_the_matching_check() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a.php", "a");
+        let config = lint_config("echo all", false);
+        let only = |c: &CheckToRun| c.id() == "php-lint";
+        let (mut app, mut tasks, _rx) = watch_app_with(config, dir.path(), &["a.php"], only);
+
+        removal_after_run(&mut app, &mut tasks, dir.path());
+
+        assert_eq!(app.results["php-lint"].status, CheckStatus::Running);
+        assert_eq!(tasks.set.len(), 1, "one re-run");
+    }
+
+    /// #270: a removal of a path already gone when the run started (git
+    /// listed it deleted) is what that run saw: dropped like an own write
+    #[tokio::test]
+    async fn test_watch_removal_absent_at_run_start_is_an_own_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = lint_config("echo all", false);
+        let only = |c: &CheckToRun| c.id() == "php-lint";
+        let (mut app, mut tasks, _rx) = watch_app_with(config.clone(), dir.path(), &[], only);
+        let listed = ChangedFiles {
+            deleted: vec!["a.php".to_string()],
+            ..app.changed_files.clone()
+        };
+        let selected = select_checks(&config, &listed, dir.path(), false).checks;
+        let check = selected.into_iter().find(only).unwrap();
+        assert_eq!(
+            check.files,
+            crate::checks::CheckFiles::RunAll,
+            "full command"
+        );
+        app.replace_check(listed, check);
+
+        removal_after_run(&mut app, &mut tasks, dir.path());
+
+        assert!(app.run.watch_queue.is_empty());
+        assert!(tasks.set.is_empty(), "nothing spawned");
+    }
+
+    /// [`git_watch_app`] with `php-lint` (`echo lint {files}`) on `a.php`
+    /// and `b.php`, both committed, `b.php` changed (`a.php` too with
+    /// `change_a`), then removed and its `--watch` batch sent
+    fn removal_of_only_match_in_batch(
+        dir: &Path,
+        change_a: bool,
+    ) -> (App, Tasks, mpsc::Receiver<TaskEvent>) {
+        let only = |c: &CheckToRun| c.id() == "php-lint";
+        let files = &["a.php", "b.php"];
+        let (mut app, mut tasks, rx) = git_watch_app(watch_config(), dir, files, only);
+        write(dir, "a.php", "a");
+        write(dir, "b.php", "b");
+        git(dir, &["add", "a.php", "b.php"]);
+        let identity = ["-c", "user.email=t@example.com", "-c", "user.name=t"];
+        git(
+            dir,
+            &[&identity[..], &["commit", "-q", "-m", "php"]].concat(),
+        );
+        if change_a {
+            write(dir, "a.php", "a changed");
+        }
+        write(dir, "b.php", "b changed");
+
+        std::fs::remove_file(dir.join("b.php")).unwrap();
+        handle_message(&mut app, touched(dir, &["b.php"]), &mut tasks);
+        (app, tasks, rx)
+    }
+
+    /// #270: a batch whose only match of a `{files}` check is a deletion
+    /// re-runs it after the refresh, on the changed files git still lists
+    #[tokio::test]
+    async fn test_watch_deletion_only_batch_reruns_on_remaining_files() {
+        if crate::watch::tests::in_git_hook() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut tasks, mut rx) = removal_of_only_match_in_batch(dir.path(), true);
+
+        assert_eq!(app.results["php-lint"].status, CheckStatus::Running);
+        handle_until(&mut app, &mut tasks, &mut rx, |e| {
+            matches!(e, TaskEvent::RetryResult(_))
+        })
+        .await;
+        let output = &app.results["php-lint"].output;
+        assert!(output.contains("lint a.php"), "{output}");
+        assert!(!output.contains("b.php"), "{output}");
+    }
+
+    /// #270: same with no changed file left: the refresh leaves the check
+    /// skipped, shown, not run
+    #[tokio::test]
+    async fn test_watch_deletion_only_batch_shows_skipped_without_files_left() {
+        if crate::watch::tests::in_git_hook() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut tasks, mut rx) = removal_of_only_match_in_batch(dir.path(), false);
+
+        assert_eq!(app.results["php-lint"].status, CheckStatus::Running);
+        handle_until(&mut app, &mut tasks, &mut rx, |e| {
+            assert!(!matches!(e, TaskEvent::RetryResult(_)), "must not run");
+            matches!(e, TaskEvent::UnrecordedResult(_))
+        })
+        .await;
+        assert_eq!(app.results["php-lint"].status, CheckStatus::Skipped);
+    }
+
+    /// The git refresh of a `--watch` run fails for a check the saves left
+    /// skipped (deletion-only match): not run, the refresh failure shown and
+    /// its previous result kept
+    #[tokio::test]
+    async fn test_watch_refresh_failure_keeps_skipped_saved_check_unrun() {
+        if OUTER_GIT_ENV.iter().any(|v| std::env::var_os(v).is_some()) {
+            eprintln!("skipped: outer git env set (running inside a git hook)");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap(); // not a repo: refresh fails
+        write(dir.path(), "a.php", "a");
+        let (mut app, mut tasks, mut rx) = watch_app(dir.path(), &["a.php"], |_| true);
+        app.changed_files.base_ref = "main".to_string();
+
+        std::fs::remove_file(dir.path().join("a.php")).unwrap();
+        handle_message(&mut app, touched(dir.path(), &["a.php"]), &mut tasks);
+        assert_eq!(app.results["php-lint"].status, CheckStatus::Running);
+        handle_until(&mut app, &mut tasks, &mut rx, |e| {
+            assert!(!matches!(e, TaskEvent::RetryResult(_)), "must not run");
+            matches!(e, TaskEvent::UnrecordedResult(_))
+        })
+        .await;
+
+        assert_refresh_failed(status_text(&app).unwrap());
+        assert_eq!(app.results["php-lint"].status, CheckStatus::Passed);
+    }
+
     /// Saving a discovery check's source in the run's selection, or a test
     /// it discovered, is covered by a run that started after the save
     #[rstest::rstest]
@@ -5479,7 +5644,11 @@ checks:
         let selected = |files: &[&str]| {
             let files: Vec<String> = files.iter().map(|f| f.to_string()).collect();
             let base_ref = crate::git::CLI_FILES_BASE_REF.to_string();
-            let changed = ChangedFiles { files, base_ref };
+            let changed = ChangedFiles {
+                files,
+                base_ref,
+                ..Default::default()
+            };
             let checks = select_checks(&config, &changed, dir.path(), false).checks;
             (changed, checks)
         };
@@ -5761,7 +5930,7 @@ checks:
         let (mut app, mut tasks, mut rx) =
             watch_app_with(config.clone(), dir.path(), files, |_| true);
 
-        let batch = touched_with(&config, dir.path(), files);
+        let batch = saved_with(&config, dir.path(), files);
         handle_message(&mut app, batch, &mut tasks);
 
         assert_eq!(app.results["a"].status, CheckStatus::Running);

@@ -80,7 +80,12 @@ fn cli_files(
         return Err(exit::ConfigError(e).into());
     }
     let base_ref = git::CLI_FILES_BASE_REF.to_string();
-    Ok((git::ChangedFiles { files, base_ref }, warnings))
+    let changed = git::ChangedFiles {
+        files,
+        base_ref,
+        ..Default::default()
+    };
+    Ok((changed, warnings))
 }
 
 /// Console modes' non-fatal warnings, on stderr (stdout stays the output)

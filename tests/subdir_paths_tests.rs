@@ -100,6 +100,22 @@ fn docker_subdir_lists_project_relative_files_under_it(
     }
 }
 
+/// #270: deletions are listed like changed files: under the exec root
+/// only, relative to it
+#[test]
+fn docker_subdir_lists_project_relative_deletions_under_it() {
+    let tmp = svc_repo(DOCKER_CONFIG);
+    let repo = dir(&tmp, "");
+    std::fs::remove_file(repo.join("svc/src/b.rs")).unwrap();
+    std::fs::remove_file(repo.join("other/o.rs")).unwrap();
+
+    let out = list(&tmp, "svc", &[], &[]);
+
+    assert_changed(&out, &["src/a.rs", "src/new.rs"]);
+    assert!(out.contains("Deleted files (1):\n  src/b.rs\n"), "{out}");
+    assert!(!out.contains("o.rs"), "outside the project: {out}");
+}
+
 #[test]
 fn docker_subdir_with_changes_only_outside_lists_none() {
     let tmp = svc_repo(DOCKER_CONFIG);
@@ -200,6 +216,7 @@ fn record_pass(svc: &Path) {
             .map(String::from)
             .to_vec(),
         base_ref: "main".to_string(),
+        ..Default::default()
     };
     let checks = select_checks(&config, &changed, svc, true).checks;
     assert!(checks[0].cache_key.is_some(), "files resolve under svc");

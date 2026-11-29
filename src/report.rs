@@ -9,6 +9,7 @@
 //! XML (escaped, XML-invalid control chars dropped) to avoid a dependency.
 
 use crate::checks::{severity_in, CheckToRun, Decision, Severity};
+use crate::git::ChangedFiles;
 use crate::runner::{CheckResult, CheckStatus, PreCommandOutcome, RunnerEvent};
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -117,8 +118,10 @@ fn remove_stale(path: &std::path::Path) -> Result<()> {
 pub struct Report<'a> {
     /// Ref changes were compared against
     pub base_ref: &'a str,
-    /// Changed file count
+    /// Changed file count (existing files)
     pub changed_files: usize,
+    /// Deleted path count ([`ChangedFiles::deleted`])
+    pub deleted_files: usize,
     /// Wall time of the whole run
     pub duration_ms: u64,
     /// Selected checks (name, group, fix command lookup)
@@ -134,6 +137,7 @@ struct JsonReport<'a> {
     version: u32,
     base_ref: &'a str,
     changed_files: usize,
+    deleted_files: usize,
     duration_ms: u64,
     summary: &'a Summary,
     checks: Vec<JsonCheck<'a>>,
@@ -185,6 +189,24 @@ impl Summary {
             *bucket += 1;
         }
         summary
+    }
+}
+
+/// Console header count of `changed`: `N files changed`, plus `, M
+/// deleted` when git listed deletions
+pub fn changed_text(changed: &ChangedFiles) -> String {
+    format!(
+        "{} files changed{}",
+        changed.files.len(),
+        deleted_suffix(changed)
+    )
+}
+
+/// `, M deleted` (empty without deletions)
+pub fn deleted_suffix(changed: &ChangedFiles) -> String {
+    match changed.deleted.len() {
+        0 => String::new(),
+        n => format!(", {n} deleted"),
     }
 }
 
@@ -284,6 +306,7 @@ impl Report<'_> {
             version: JSON_VERSION,
             base_ref: self.base_ref,
             changed_files: self.changed_files,
+            deleted_files: self.deleted_files,
             duration_ms: self.duration_ms,
             summary: &self.summary,
             checks: checks.collect(),
@@ -537,6 +560,7 @@ mod tests {
             resolved_command: "true".into(),
             resolved_fix_command: fix.map(Into::into),
             cache_key: None,
+            trigger_inputs: Vec::new(),
             selected_from: Default::default(),
         }
     }
@@ -573,11 +597,24 @@ mod tests {
         Report {
             base_ref: "origin/main",
             changed_files: 3,
+            deleted_files: 1,
             duration_ms: 5000,
             checks,
             results,
             summary: Summary::of(checks, results),
         }
+    }
+
+    /// D2: deletions counted apart, only when there are any
+    #[test]
+    fn changed_text_counts_deletions_apart() {
+        let mut changed = ChangedFiles {
+            files: vec!["a.rs".into(), "b.rs".into()],
+            ..ChangedFiles::default()
+        };
+        assert_eq!(changed_text(&changed), "2 files changed");
+        changed.deleted = vec!["c.rs".into()];
+        assert_eq!(changed_text(&changed), "2 files changed, 1 deleted");
     }
 
     #[test]
@@ -588,6 +625,7 @@ mod tests {
         assert_eq!(doc["version"], 1);
         assert_eq!(doc["base_ref"], "origin/main");
         assert_eq!(doc["changed_files"], 3);
+        assert_eq!(doc["deleted_files"], 1);
         assert_eq!(doc["duration_ms"], 5000);
         assert_eq!(
             doc["summary"],

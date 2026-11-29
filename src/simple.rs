@@ -87,8 +87,8 @@ pub async fn run(
     let console = Console::of(&report);
     if console.text {
         cprintln!(
-            "\x1b[1mCI Checks\x1b[0m - {} files changed vs {}",
-            changed_files.len(),
+            "\x1b[1mCI Checks\x1b[0m - {} vs {}",
+            crate::report::changed_text(&changed_files),
             changed_files.base_ref
         );
         cprintln!();
@@ -101,7 +101,8 @@ pub async fn run(
     let elapsed = start_time.elapsed();
     let run = Report {
         base_ref: &changed_files.base_ref,
-        changed_files: changed_files.len(),
+        changed_files: changed_files.files.len(),
+        deleted_files: changed_files.deleted.len(),
         duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
         checks: &checks,
         results: &all_results,
@@ -655,6 +656,7 @@ mod tests {
             resolved_command: command.into(),
             resolved_fix_command: None,
             cache_key: None,
+            trigger_inputs: Vec::new(),
             selected_from: Default::default(),
         }
     }
@@ -754,6 +756,7 @@ mod tests {
         let run = Report {
             base_ref: "main",
             changed_files: 1,
+            deleted_files: 0,
             duration_ms: 0,
             checks: &checks,
             results,
@@ -838,6 +841,7 @@ mod tests {
         let run = Report {
             base_ref: "main",
             changed_files: 1,
+            deleted_files: 0,
             duration_ms: 0,
             checks,
             results,

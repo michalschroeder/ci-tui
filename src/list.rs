@@ -138,29 +138,14 @@ fn selection_reasons(selection: &Selection) -> Vec<String> {
     };
     let mut reasons = Vec::new();
 
-    if let Some(fp @ FilePatternEval { key, kept, .. }) = &eval.file_pattern {
-        reasons.push(if fp.is_empty() {
-            format!("file_pattern `{key}`: no changed file matched")
-        } else if kept.is_empty() {
-            let fallback = eval.filter_fallback().map(|files| match files {
-                CheckFiles::RunAll => "; runs full command (no {files})",
-                CheckFiles::SkippedNoMatch => "; command needs {files}",
-                // Never a no-files fallback
-                CheckFiles::Files(_) | CheckFiles::OnDemand => "",
-            });
-            format!(
-                "file_pattern `{key}`: every match dropped by files_filter{}",
-                fallback.unwrap_or_default()
-            )
-        } else {
-            format!("file_pattern `{key}` matched: {}", kept.join(", "))
-        });
+    if let Some(fp) = &eval.file_pattern {
+        reasons.push(file_pattern_reason(fp, eval.filter_fallback()));
     }
 
     if let Some(discovery) = &eval.discovery {
         reasons.push(discovery_reason(
             &discovery.config.source_pattern,
-            &discovery.sources,
+            &sources_text(&discovery.sources, &discovery.deleted),
             &discovery.outcome,
             eval.file_pattern_matched() || eval.on_demand(),
         ));
@@ -184,14 +169,52 @@ fn selection_reasons(selection: &Selection) -> Vec<String> {
     reasons
 }
 
-/// Reason for a `test_discovery` trigger. With `decided` (a file_pattern
-/// match or `on_demand` decides the run) no-tests fallbacks don't apply.
-fn discovery_reason(
-    key: &str,
-    sources: &[&str],
-    outcome: &DiscoveryOutcome,
-    decided: bool,
-) -> String {
+/// Reason for a `file_pattern` trigger: the files kept for `{files}` (or
+/// that `files_filter` dropped every changed one), the deleted matches, and
+/// the no-files `fallback` when nothing is left for `{files}`
+fn file_pattern_reason(fp: &FilePatternEval, fallback: Option<CheckFiles>) -> String {
+    let FilePatternEval {
+        key,
+        kept,
+        dropped,
+        deleted,
+    } = fp;
+    let deleted = deleted.join(", ");
+    let mut reason = if !kept.is_empty() {
+        format!("file_pattern `{key}` matched: {}", kept.join(", "))
+    } else if !dropped.is_empty() {
+        format!("file_pattern `{key}`: every changed match dropped by files_filter")
+    } else if !deleted.is_empty() {
+        format!("file_pattern `{key}` matched deleted: {deleted}")
+    } else {
+        return format!("file_pattern `{key}`: no changed file matched");
+    };
+    if !deleted.is_empty() && !(kept.is_empty() && dropped.is_empty()) {
+        reason += &format!("; deleted: {deleted}");
+    }
+    reason
+        + match fallback {
+            Some(CheckFiles::RunAll) => "; runs full command (no {files})",
+            Some(CheckFiles::SkippedNoMatch) => "; command needs {files}",
+            // Never a no-files fallback
+            Some(CheckFiles::Files(_) | CheckFiles::OnDemand) | None => "",
+        }
+}
+
+/// Discovery sources for a reason: `a, b`, deleted ones marked
+/// (`a, deleted: c`)
+fn sources_text(sources: &[&str], deleted: &[&str]) -> String {
+    let mut parts: Vec<String> = sources.iter().map(|s| s.to_string()).collect();
+    if !deleted.is_empty() {
+        parts.push(format!("deleted: {}", deleted.join(", ")));
+    }
+    parts.join(", ")
+}
+
+/// Reason for a `test_discovery` trigger (`sources`: [`sources_text`]).
+/// With `decided` (a file_pattern match or `on_demand` decides the run)
+/// no-tests fallbacks don't apply.
+fn discovery_reason(key: &str, sources: &str, outcome: &DiscoveryOutcome, decided: bool) -> String {
     let no_tests = |fallback: &str| match decided {
         true => "no tests found".to_string(),
         false => format!("no tests found; {fallback}"),
@@ -204,10 +227,11 @@ fn discovery_reason(
         DiscoveryOutcome::NoTestsRunAll => no_tests("runs full command (no {files})"),
         DiscoveryOutcome::NoTestsSkip => no_tests("command needs {files}"),
     };
-    format!("test_discovery `{key}` ({}): {detail}", sources.join(", "))
+    format!("test_discovery `{key}` ({sources}): {detail}")
 }
 
-/// Render the full `--list` report: base ref, changed files, checks by group.
+/// Render the full `--list` report: base ref, changed files, deleted
+/// files (when any), checks by group.
 ///
 /// `base_override` is the `--base` value, if given.
 pub fn render(
@@ -228,10 +252,11 @@ pub fn render(
     if files.is_empty() {
         out.push_str("Changed files (0): none\n");
     } else {
-        let _ = writeln!(out, "Changed files ({}):", files.len());
-        for file in files {
-            let _ = writeln!(out, "  {file}");
-        }
+        write_paths(&mut out, "Changed files", files);
+    }
+    let deleted = &changed_files.deleted;
+    if !deleted.is_empty() {
+        write_paths(&mut out, "Deleted files", deleted);
     }
 
     for (group, group_config) in config.groups() {
@@ -251,6 +276,14 @@ pub fn render(
         count(Decision::Skipped)
     );
     out
+}
+
+/// `<title> (N):` and one indented line per path
+fn write_paths(out: &mut String, title: &str, paths: &[String]) {
+    let _ = writeln!(out, "{title} ({}):", paths.len());
+    for path in paths {
+        let _ = writeln!(out, "  {path}");
+    }
 }
 
 /// Decision line plus one indented line per reason.
