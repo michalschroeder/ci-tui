@@ -62,6 +62,20 @@ pub async fn collect_events(
     events
 }
 
+/// Await `run` (a `CheckRunner::run_checks` sending into `rx`'s channel)
+/// while taking its events, as a real receiver does: the runner starts
+/// each group after the first only once the events so far were taken.
+/// Every event, in order.
+#[allow(dead_code)]
+pub async fn run_collecting(
+    run: impl std::future::Future<Output = anyhow::Result<()>>,
+    rx: tokio::sync::mpsc::Receiver<ci_tui::runner::RunnerEvent>,
+) -> Vec<ci_tui::runner::RunnerEvent> {
+    let (result, events) = tokio::join!(run, collect_events(rx));
+    result.unwrap();
+    events
+}
+
 /// Reason of the `PreCommandSkipped` event for pre-command `pre`, if any
 #[allow(dead_code)]
 pub fn skipped_reason(events: &[ci_tui::runner::RunnerEvent], pre: &str) -> Option<String> {
@@ -187,14 +201,50 @@ pub fn run_ci_tui_env(
     args: &[&str],
     env: &[(&str, &str)],
 ) -> std::process::Output {
-    isolated_git_command(env!("CARGO_BIN_EXE_ci-tui"))
-        .current_dir(dir)
-        .env("GIT_CEILING_DIRECTORIES", dir.parent().unwrap())
-        .env_remove("GITHUB_ACTIONS")
+    ci_tui_command(dir)
         .envs(env.iter().copied())
         .args(args)
         .output()
         .unwrap()
+}
+
+/// `Command` for the ci-tui binary in `dir`, as [`run_ci_tui`] runs it
+/// ([`OUTER_GIT_ENV`] and `GITHUB_ACTIONS` cleared, git discovery capped at
+/// `dir`), for callers that set up stdio themselves
+#[allow(dead_code)]
+pub fn ci_tui_command(dir: &std::path::Path) -> std::process::Command {
+    let mut cmd = isolated_git_command(env!("CARGO_BIN_EXE_ci-tui"));
+    cmd.current_dir(dir)
+        .env("GIT_CEILING_DIRECTORIES", dir.parent().unwrap())
+        .env_remove("GITHUB_ACTIONS");
+    cmd
+}
+
+/// Poll `done` every 20 ms until it holds (true) or `timeout` passes
+/// (false). Blocks the thread: not for a test whose runtime must keep
+/// running meanwhile.
+#[allow(dead_code)]
+pub fn wait_until(timeout: std::time::Duration, done: impl Fn() -> bool) -> bool {
+    let start = std::time::Instant::now();
+    while !done() {
+        if start.elapsed() > timeout {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    true
+}
+
+/// Process `pid` is gone, or a zombie / dead (killed, not yet reaped: in a
+/// container without an init nobody may reap it). Linux (`/proc`).
+#[allow(dead_code)]
+pub fn is_dead(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(_) => true,
+        Ok(stat) => stat
+            .rsplit_once(')')
+            .is_some_and(|(_, rest)| rest.trim_start().starts_with(['Z', 'X'])),
+    }
 }
 
 /// [`run_ci_tui_env`] in `<tmp>/repo/<dir>` with git discovery capped at

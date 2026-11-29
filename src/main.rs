@@ -3,9 +3,18 @@ use ci_tui::cli::{filter_error, missing_config_error, run_config, Cli, Command, 
 use ci_tui::exit;
 use ci_tui::runner::ExecTarget;
 use ci_tui::{
-    cache, checks, commands, config, filter, fix, git, list, preflight, report, schema, simple, ui,
+    cache, checks, color, commands, config, filter, fix, git, list, preflight, report, schema,
+    simple, ui,
 };
 use std::io::IsTerminal;
+
+/// `eprintln!` that never panics: a failed stderr write (closed pipe, full
+/// disk) is ignored, there is nowhere left to report it
+macro_rules! stderr_line {
+    ($($arg:tt)*) => {
+        color::write_stderr(&format!("{}\n", format_args!($($arg)*)))
+    };
+}
 
 fn git_detect_changes_or_exit(
     exec_root: &std::path::Path,
@@ -19,10 +28,10 @@ fn git_detect_changes_or_exit(
         (false, None) => git::detect_changes(exec_root, git_config),
     };
     result.unwrap_or_else(|e| {
-        eprintln!("Error: {e:#}");
+        stderr_line!("Error: {e:#}");
         // Any other git error says what is wrong; a hint would blame the base ref
         if e.is::<git::BaseRefNotFound>() {
-            eprintln!("\n{}", base_ref_hint(base_override));
+            stderr_line!("\n{}", base_ref_hint(base_override));
         }
         std::process::exit(exit::ENV_ERROR);
     })
@@ -91,7 +100,7 @@ fn cli_files(
 /// Console modes' non-fatal warnings, on stderr (stdout stays the output)
 fn print_warnings(warnings: &[String]) {
     for warning in warnings {
-        eprintln!("Warning: {warning}");
+        stderr_line!("Warning: {warning}");
     }
 }
 
@@ -99,44 +108,37 @@ fn print_warnings(warnings: &[String]) {
 /// when it cannot be resolved (e.g. `--files` outside a repo).
 fn local_exec_root(cwd: &std::path::Path) -> std::path::PathBuf {
     git::repo_root(cwd).unwrap_or_else(|e| {
-        eprintln!("Warning: {e:#}; running checks from the current directory");
+        stderr_line!("Warning: {e:#}; running checks from the current directory");
         cwd.to_path_buf()
     })
 }
 
-/// Print the config JSON Schema; a closed pipe (`ci-tui schema | head`) is not an error.
-fn print_schema() -> Result<()> {
-    use std::io::Write;
-    match std::io::stdout()
-        .lock()
-        .write_all(schema::generate().as_bytes())
-    {
-        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
-        _ => Ok(()),
-    }
+/// Print `text` to stdout as is, never panicking: a closed pipe (`ci-tui
+/// schema | head`) is not an error, any other write error is (exit 3)
+fn print_stdout(text: &str) -> Result<()> {
+    Ok(color::closed_pipe_ok(color::write_stdout(text))?)
 }
 
 /// Run `init` / `validate` / `schema` and print the outcome.
 fn run_subcommand(command: Command, config: Option<std::path::PathBuf>) -> Result<()> {
     let cwd = std::env::current_dir()?;
     let Some(path) = command.config_path(config, &cwd) else {
-        return print_schema();
+        return print_stdout(&schema::generate());
     };
     if let Command::Init { .. } = command {
         // The repo the config lands in, not the one `init` runs from
         let config_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
         let base_branch = commands::detect_base_branch(config_dir.unwrap_or(&cwd));
         commands::init(&path, &base_branch)?;
-        println!("Wrote {} (git.base_branch: {base_branch})", path.display());
-        println!(
-            "Edit the checks section, then run: ci-tui --config {}",
-            path.display()
-        );
+        let path = path.display();
+        print_stdout(&format!(
+            "Wrote {path} (git.base_branch: {base_branch})\n\
+            Edit the checks section, then run: ci-tui --config {path}\n"
+        ))
     } else {
         commands::validate(&path)?;
-        println!("OK: {} is valid", path.display());
+        print_stdout(&format!("OK: {} is valid\n", path.display()))
     }
-    Ok(())
 }
 
 fn main() {
@@ -147,7 +149,7 @@ fn main() {
         .map_err(anyhow::Error::from)
         .and_then(|runtime| runtime.block_on(run()));
     let code = result.unwrap_or_else(|e| {
-        eprintln!("Error: {e:?}");
+        stderr_line!("Error: {e:?}");
         exit::code_for(&e)
     });
     if code != exit::SUCCESS {
@@ -162,27 +164,18 @@ async fn interruptible(fut: impl std::future::Future<Output = Result<i32>>) -> R
     tokio::select! {
         result = fut => result,
         _ = tokio::signal::ctrl_c() => {
-            eprintln!("\nInterrupted");
+            stderr_line!("\nInterrupted");
             Ok(exit::INTERRUPTED)
         }
     }
 }
 
-/// Exit code 0 once `fut` succeeds
-async fn succeeded(fut: impl std::future::Future<Output = Result<()>>) -> Result<i32> {
-    fut.await.map(|()| exit::SUCCESS)
-}
-
 /// Set the console color switches and install color-eyre for better panic
-/// reports (errors are ignored if it fails), themeless with color off
-fn init_color(colors: ci_tui::color::ConsoleColor) {
-    ci_tui::color::set_enabled(colors);
-    let hook = if colors.stdout {
-        color_eyre::config::HookBuilder::default()
-    } else {
-        color_eyre::config::HookBuilder::blank()
-    };
-    let _ = hook.install();
+/// reports (errors are ignored if it fails), without ANSI escapes when
+/// stderr color is off ([`color::panic_hook`])
+fn init_color(colors: color::ConsoleColor) {
+    color::set_enabled(colors);
+    let _ = color::panic_hook(colors).install();
 }
 
 /// Process exit code of the whole run
@@ -227,7 +220,7 @@ async fn run() -> Result<i32> {
     let console = cli.list || cli.fix || simple_mode;
     let filter_notice = filter::describe(&cli.only, &cli.groups);
     if let Some(notice) = filter_notice.as_ref().filter(|_| console) {
-        eprintln!("{notice}");
+        stderr_line!("{notice}");
     }
 
     // Local mode runs commands from the repo root so repo-relative {files}
@@ -260,10 +253,8 @@ async fn run() -> Result<i32> {
     // Dry run: explain check selection, execute nothing
     if cli.list {
         let explained = list::explain_checks_cached(&config, &changed_files, &exec_root, &cache);
-        print!(
-            "{}",
-            list::render(&config, &changed_files, cli.base.as_deref(), &explained)
-        );
+        let base = cli.base.as_deref();
+        print_stdout(&list::render(&config, &changed_files, base, &explained))?;
         return Ok(exit::SUCCESS);
     }
 
@@ -299,7 +290,7 @@ async fn run() -> Result<i32> {
         let verify = (!cli.no_verify).then_some(checks_to_run);
         let filtered_out = had_fixes && fix::count_fix_checks(&config) == 0;
         let fix = fix::run(config, changed_files, exec_root, verify, filtered_out);
-        return interruptible(succeeded(fix)).await;
+        return interruptible(fix).await;
     }
 
     if simple_mode {

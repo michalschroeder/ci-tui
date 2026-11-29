@@ -19,7 +19,7 @@ use common::configs::{
     G1_STOPPED, YAML_HEAD,
 };
 use common::{
-    assert_code, collect_events, finished, log_lines, outcomes, run_config, run_simple,
+    assert_code, finished, log_lines, outcomes, run_collecting, run_config, run_simple,
     select_for_a_txt, skipped_reason, stdout,
 };
 
@@ -51,8 +51,8 @@ async fn run_full(config: CiConfig) -> (Vec<RunnerEvent>, Vec<String>) {
     let checks = select_for_a_txt(&config, tmp.path());
     let runner = CheckRunner::with_executor(config, tmp.path(), Arc::new(RealCommandExecutor));
     let (tx, rx) = tokio::sync::mpsc::channel(100);
-    runner.run_checks(checks, tx).await.unwrap();
-    (collect_events(rx).await, log_lines(tmp.path()))
+    let events = run_collecting(runner.run_checks(checks, tx), rx).await;
+    (events, log_lines(tmp.path()))
 }
 
 fn ran(status: CheckStatus) -> (CheckStatus, bool, String) {
