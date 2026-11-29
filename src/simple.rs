@@ -368,12 +368,12 @@ impl SimpleRun {
 
     /// Result lines of `results` (checks looked up in `checks`)
     fn print_results(&self, checks: &[CheckToRun], results: &[CheckResult]) -> Printed {
-        if self.console.text {
-            for result in results {
-                print_result(result, severity_in(checks, result))?;
-            }
+        if !self.console.text {
+            return Ok(());
         }
-        Ok(())
+        results
+            .iter()
+            .try_for_each(|r| print_result(r, severity_in(checks, r)))
     }
 
     /// Blank line after a group (and `::endgroup::` with annotations)
