@@ -35,7 +35,7 @@ max_parallel: 2
 notify: true
 ```
 
-Any other key, a wrong type (an unquoted `8080` / `true` env value or `service` too: [quote them](#top-level-structure)) or invalid YAML fails startup (exit 2) naming the file; mode rules still apply to the merged config (`docker.service` with `docker.image` is rejected). `docker` keys are ignored when the config has no `docker:` section (e.g. `runner: local`). CLI flags beat both files (`--jobs` replaces `max_parallel`, `--notify` enables `notify`). Overrides count toward the result cache like the config itself (`notify` excepted); a file with nothing else that applies (only `notify`, or `docker` keys without a `docker:` section) leaves the config exactly as `ci-tui.yaml` has it.
+Any other key, a wrong type (an unquoted `8080` / `true` env value or `service` too: [quote them](#top-level-structure)) or invalid YAML fails startup (exit 2) naming the file; mode rules still apply to the merged config (`docker.service` with `docker.image` is rejected). `docker` keys are ignored when the config has no `docker:` section (e.g. `runner: local`). CLI flags beat both files (`--jobs` replaces `max_parallel`, `--notify` enables `notify`). Overrides count toward the result cache like the config itself (`notify` excepted); a file with nothing else that applies (only `notify`, or `docker` keys without a `docker:` section) leaves the config exactly as `ci-tui.yaml` has it. Either way, values keep their spelling as written in each file (`1.10` stays `1.10`): the overrides are applied onto the config, only the mode rules are checked on the merged YAML. `docker` keys apply only with `runner: docker` and `local.env` only with `runner: local`, as the sections they adjust.
 
 ## Top-Level Structure
 
@@ -86,7 +86,7 @@ local:
     APP_ENV: testing
 ```
 
-With `runner: local`, checks and pre-commands run directly on the host from the git repository root (so `{files}` paths resolve from any subdirectory); changed files are detected across the whole repo, repo-relative, even with the config in a subdirectory. The `docker` section becomes optional and is ignored, but if present it must still be a valid `docker` section. Per-check / pre-command `service` is rejected at load time in local mode. `local.env` applies to every mode (TUI, `--simple`, `--fix`). Use this when your toolchain runs natively. It gives up CI environment parity — prefer docker mode when your CI runs in containers.
+With `runner: local`, checks and pre-commands run directly on the host from the git repository root (so `{files}` paths resolve from any subdirectory); changed files are detected across the whole repo, repo-relative, even with the config in a subdirectory. The `docker` section becomes optional and is ignored, but if present it must still be a valid `docker` section. Per-check / pre-command `service` is rejected at load time in local mode. `local.env` applies to every mode (TUI, `--simple`, `--fix`); for its keys see [Environment Variable Keys](#environment-variable-keys). Use this when your toolchain runs natively. It gives up CI environment parity — prefer docker mode when your CI runs in containers.
 
 ## Docker Configuration
 
@@ -94,8 +94,8 @@ The `docker` section configures how CI-TUI interacts with Docker containers. Req
 
 It has two modes, picked by `image`:
 
-- **Compose mode** (no `image`): every check / pre-command / fix runs in a compose service — the check's `service`, else `docker.service`. CI-TUI asks Compose for the service's running container (`docker compose --project-directory <project_dir> ps --status running <service>`, first id; paused / restarting containers don't count) and `docker exec`s into it. One-off `docker compose run` containers are never used — neither another ci-tui's check container nor your own `docker compose run <service> bash` shell; without an `up` service container, checks run in fresh ones as below. Container names are never guessed, so `container_name:`, Compose v1 names and custom project names all work. When the service has no running container, the command runs in a fresh one of that service: `docker compose --project-directory <project_dir> run --rm -T --name ci-tui-<token>-<n> [-e K=V ...] <service> <shell> -c '<cmd>'` (the service's own image, volumes and working_dir from the compose file). Like any `docker compose run`, this also starts the service's `depends_on` services, which stay running afterwards. Running containers are looked up once per service per run (TUI run, `--simple`, `--fix`); a container started or stopped mid-run is noticed on the next run. Compose itself honors `COMPOSE_FILE`, `COMPOSE_PROJECT_NAME` etc. from the environment.
-- **Plain-image mode** (`image` set): every command runs in `docker run --rm --name ci-tui-<token>-<n> [-v <volume_mount>] [--user <user>] [-e K=V ...] -w <work_dir> <image> <shell> -c '<cmd>'`. No compose calls; `project_dir` and `service` (in `docker` and per check / pre-command) are config errors (exit 2).
+- **Compose mode** (no `image`): every check / pre-command / fix runs in a compose service — the check's `service`, else `docker.service`. CI-TUI asks Compose for the service's running container (`docker compose --project-directory <project_dir> ps --status running <service>`, first id; paused / restarting containers don't count) and `docker exec`s into it. One-off `docker compose run` containers are never used — neither another ci-tui's check container nor your own `docker compose run <service> bash` shell; without an `up` service container, checks run in fresh ones as below. Container names are never guessed, so `container_name:`, Compose v1 names and custom project names all work. When the service has no running container, the command runs in a fresh one of that service: `docker compose --project-directory <project_dir> run --rm -T --name ci-tui-<token>-<n> [-e 'K=V' ...] <service> <shell> -c '<cmd>'` (the service's own image, volumes and working_dir from the compose file). Like any `docker compose run`, this also starts the service's `depends_on` services, which stay running afterwards. Running containers are looked up once per service per run (TUI run, `--simple`, `--fix`); a container started or stopped mid-run is noticed on the next run. Compose itself honors `COMPOSE_FILE`, `COMPOSE_PROJECT_NAME` etc. from the environment.
+- **Plain-image mode** (`image` set): every command runs in `docker run --rm --name ci-tui-<token>-<n> [-v <volume_mount>] [--user <user>] [-e 'K=V' ...] -w <work_dir> <image> <shell> -c '<cmd>'`. No compose calls; `project_dir` and `service` (in `docker` and per check / pre-command) are config errors (exit 2).
 
 ```yaml
 # Compose mode
@@ -168,6 +168,13 @@ docker:
 - Key-value pairs of environment variables; values are strings: quote numbers, bools and empty values (`"8080"`, `"true"`, `"1.10"`, `""`)
 - Passed to all `docker exec` / `docker compose run` / `docker run` commands
 - Individual checks can add additional env vars
+- Keys: see [Environment Variable Keys](#environment-variable-keys)
+
+## Environment Variable Keys
+
+Every `env` map (`docker.env`, `local.env`, check and pre-command `env`, and those in `ci-tui.local.yaml`) accepts any non-empty key without `=` or a NUL character, with any string value without a NUL character, whatever the `runner`; a key given twice is rejected too, also as `1` and `"1"` (the same env key). Anything else fails the load (exit 2), naming the file, where the map is (e.g. ``checks.<group>.checks.<id>: `env` ``, with the line) and the key. Keys need not be shell identifiers: `A.B`, `A-B`, `1A`, `-A` or `A B` are passed to the command as written. Each `KEY=value` is single-quoted as a whole (`env -- 'K=V' <shell> -c ...` locally, `docker ... -e 'K=V' ...`), so no key or value can inject shell syntax. Pre-commands with `host: true` get no env at all (until #314).
+
+Whether a non-identifier key reaches the tool depends on the shell that runs the command (`local.shell` / `docker.shell`): bash and Alpine's busybox `ash` keep such variables, but dash (`/bin/sh` on Debian / Ubuntu) and some busybox builds drop them before running the command. With such a shell, those keys never reach the tool: use bash or a key that is an identifier.
 
 ## Git Configuration
 
@@ -380,7 +387,8 @@ checks:
 
 **`env`** (optional)
 - Additional environment variables for this check (string values: quote `"8080"`, `"true"`, `""`)
-- Merged with global docker.env
+- Merged over `docker.env` / `local.env` (the check's value wins per key)
+- Keys: see [Environment Variable Keys](#environment-variable-keys)
 
 **`timeout`** (optional)
 - Max runtime as `<n>s`, `<n>m` or `<n>h` (e.g. `30s`, `10m`, `1h`); must be > 0
@@ -695,7 +703,9 @@ checks:
 
 **`env`** (optional)
 - Additional environment variables (string values: quote `"8080"`, `"true"`, `""`)
-- Merged with global docker.env
+- Merged over `docker.env` / `local.env` (the pre-command's value wins per key)
+- Not applied with `host: true`: such a pre-command gets neither its own `env` nor the global one (until #314)
+- Keys: see [Environment Variable Keys](#environment-variable-keys)
 
 **`timeout`** (optional)
 - Same format and fallback as the check `timeout`

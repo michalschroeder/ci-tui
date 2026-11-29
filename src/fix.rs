@@ -844,7 +844,7 @@ mod tests {
             mock.expect_running_container()
                 .returning(|_, _, _| Some("cid".into()));
             mock.expect_execute()
-                .withf(|cmd, _, _| cmd.contains("-e APP_ENV='ci'"))
+                .withf(|cmd, _, _| cmd.contains("-e 'APP_ENV=ci'"))
                 .times(1)
                 .returning(|_, _, _| CommandOutput {
                     success: true,

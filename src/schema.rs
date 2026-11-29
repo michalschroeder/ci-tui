@@ -72,6 +72,11 @@ mod tests {
          git: {base_branch: main, fallback_branch: HEAD~1}\nfile_patterns: {}\nchecks: {}\n"
             .to_string()
     )]
+    #[case::env_keys_that_are_no_identifiers(
+        "version: 2\nrunner: local\nlocal: {env: {A.B: x, \"-A\": y, 1.10: z, A B: w}}\n\
+         git: {base_branch: main, fallback_branch: HEAD~1}\nfile_patterns: {}\nchecks: {}\n"
+            .to_string()
+    )]
     #[case::local_runner_without_docker(
         "version: 2\nrunner: local\ngit: {base_branch: main, fallback_branch: HEAD~1}\n\
          file_patterns: {}\nchecks: {}\n"
@@ -98,6 +103,10 @@ mod tests {
     #[case::bad_runner("runner: podman\n")]
     #[case::zero_max_parallel("max_parallel: 0\n")]
     #[case::zero_group_max_parallel("    max_parallel: 0\n")]
+    #[case::empty_env_key("        env: {\"\": x}\n")]
+    #[case::env_key_with_equals("        env: {\"A=B\": x}\n")]
+    #[case::env_key_with_nul("        env: {\"A\\0B\": x}\n")]
+    #[case::env_value_with_nul("        env: {A: \"x\\0y\"}\n")]
     #[case::unknown_strategy(
         "        triggers:\n          test_discovery:\n            source_pattern: src\n            \
          strategies:\n              - type: magic\n"
@@ -367,6 +376,10 @@ checks:
     #[case::service_with_image(
         "docker: {project_dir: ., shell: bash}\n",
         "docker: {image: img, service: app, shell: bash}\n"
+    )]
+    #[case::docker_env_key_with_equals(
+        "docker: {project_dir: ., shell: bash}\n",
+        "docker: {project_dir: ., shell: bash, env: {\"A=B\": x}}\n"
     )]
     #[case::removed_docker_container(
         "docker: {project_dir: ., shell: bash}\n",

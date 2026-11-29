@@ -129,10 +129,7 @@
         },
         "env": {
           "description": "Additional environment variables for this check (merged with global env)",
-          "type": "object",
-          "additionalProperties": {
-            "type": "string"
-          },
+          "$ref": "#/$defs/Env",
           "default": {}
         },
         "error_pattern": {
@@ -228,10 +225,7 @@
       "properties": {
         "env": {
           "description": "Environment variables passed to every docker command",
-          "type": "object",
-          "additionalProperties": {
-            "type": "string"
-          },
+          "$ref": "#/$defs/Env",
           "default": {}
         },
         "image": {
@@ -334,6 +328,18 @@
         }
       }
     },
+    "Env": {
+      "description": "Environment variables: any key that is non-empty, without `=` or NUL; any string value without NUL",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[^\\x00]*$"
+      },
+      "propertyNames": {
+        "minLength": 1,
+        "pattern": "^[^=\\x00]*$"
+      }
+    },
     "FilePattern": {
       "description": "File pattern definition with optional color for UI display",
       "type": "object",
@@ -431,10 +437,7 @@
       "properties": {
         "env": {
           "description": "Environment variables for all local check commands",
-          "type": "object",
-          "additionalProperties": {
-            "type": "string"
-          },
+          "$ref": "#/$defs/Env",
           "default": {}
         },
         "shell": {
@@ -497,10 +500,7 @@
         },
         "env": {
           "description": "Additional environment variables for this command (merged with global env)",
-          "type": "object",
-          "additionalProperties": {
-            "type": "string"
-          },
+          "$ref": "#/$defs/Env",
           "default": {}
         },
         "host": {
