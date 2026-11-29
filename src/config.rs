@@ -27,7 +27,7 @@ use regex::Regex;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -240,6 +240,130 @@ where
     deserialize_regex(deserializer, "files_filter")
 }
 
+/// Deserialize an `env:` map, rejecting entries that can never be in a
+/// process environment ([`env_entry_error`]); serde_yaml adds the path and
+/// line, as for `timeout`
+fn deserialize_env<'de, D>(
+    deserializer: D,
+) -> std::result::Result<HashMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let EnvEntries(entries) = EnvEntries::deserialize(deserializer)?;
+    check_env(&entries).map_err(serde::de::Error::custom)?;
+    Ok(entries.into_iter().collect())
+}
+
+/// Schema of every `env:` map (`$defs/Env`): what [`deserialize_env`]
+/// accepts, bar keys given twice (`1` and `"1"`), which a schema cannot see
+struct EnvSchema;
+
+impl JsonSchema for EnvSchema {
+    fn schema_name() -> Cow<'static, str> {
+        "Env".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "description": "Environment variables: any key that is non-empty, \
+                without `=` or NUL; any string value without NUL",
+            "type": "object",
+            "propertyNames": {"minLength": 1, "pattern": "^[^=\\x00]*$"},
+            "additionalProperties": {"type": "string", "pattern": "^[^\\x00]*$"}
+        })
+    }
+}
+
+/// [`deserialize_env`] for the optional `env:` maps of [`LocalOverrides`]
+fn deserialize_env_override<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<IndexMap<String, String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(EnvEntries(entries)) = Option::<EnvEntries>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    check_env(&entries).map_err(serde::de::Error::custom)?;
+    Ok(Some(entries.into_iter().collect()))
+}
+
+/// Entries of an `env:` map in file order, keys converted to strings: `1`
+/// and `"1"` stay two entries for [`check_env`] (a map would keep the last)
+struct EnvEntries(Vec<(String, String)>);
+
+impl<'de> Deserialize<'de> for EnvEntries {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_map(EnvEntriesVisitor)
+    }
+}
+
+/// Visitor collecting [`EnvEntries`]
+struct EnvEntriesVisitor;
+
+impl<'de> serde::de::Visitor<'de> for EnvEntriesVisitor {
+    type Value = EnvEntries;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a map of environment variables")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> std::result::Result<EnvEntries, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut entries = Vec::new();
+        while let Some(entry) = map.next_entry()? {
+            entries.push(entry);
+        }
+        Ok(EnvEntries(entries))
+    }
+}
+
+/// Error for the first (by key) entry of `entries` that
+/// [`env_entry_error`] rejects, else for the first key given twice
+fn check_env(entries: &[(String, String)]) -> std::result::Result<(), String> {
+    let invalid = entries.iter().filter_map(env_entry_error).min();
+    let error = invalid.map(|(_, error)| error).or_else(|| {
+        let key = duplicate_key(entries)?;
+        Some(format!(
+            "duplicate entry with key {key:?} (keys compare as strings: `1` and `\"1\"` are one)"
+        ))
+    });
+    match error {
+        Some(error) => Err(format!("`env`: {error}")),
+        None => Ok(()),
+    }
+}
+
+/// First key of `entries` that an earlier entry has too
+fn duplicate_key(entries: &[(String, String)]) -> Option<&String> {
+    let mut seen = HashSet::new();
+    entries
+        .iter()
+        .map(|(key, _)| key)
+        .find(|key| !seen.insert(*key))
+}
+
+/// `(key, error)` if `key: value` can never be a process env entry: a key
+/// that is empty or contains `=` (ends the name) or NUL (ends the C
+/// string), or a value containing NUL. Anything else reaches commands, the
+/// whole `'K=V'` quoted ([`crate::runner`] `env_assignments`), so keys like
+/// `A.B` or `-A` are fine.
+fn env_entry_error((key, value): &(String, String)) -> Option<(&String, String)> {
+    let error = if key.is_empty() || key.contains(['=', '\0']) {
+        format!("invalid key {key:?} (keys must be non-empty, without `=` or NUL)")
+    } else if value.contains('\0') {
+        format!("value of key {key:?} contains NUL")
+    } else {
+        return None;
+    };
+    Some((key, error))
+}
+
 /// Built-in error-line regex for checks without `error_pattern`. Matches error
 /// indicators, not paths or counts: `error:` / `Error[E0308]:` (so `src/Error.php`
 /// and `0 error(s)` stay unmarked), whole-word `ERROR` / `FAIL` / `FAILED` /
@@ -332,7 +456,8 @@ pub struct LocalConfig {
     #[serde(default = "default_local_shell")]
     pub shell: String,
     /// Environment variables for all local check commands
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_env")]
+    #[schemars(with = "EnvSchema")]
     pub env: HashMap<String, String>,
 }
 
@@ -407,7 +532,8 @@ pub(crate) struct RawDockerConfig {
     /// Shell to use inside container (e.g., "bash" or "/bin/sh" for Alpine)
     shell: String,
     /// Environment variables passed to every docker command
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_env")]
+    #[schemars(with = "EnvSchema")]
     env: HashMap<String, String>,
 }
 
@@ -742,7 +868,8 @@ pub struct CheckDefinition {
     #[serde(default)]
     pub allow_failure: bool,
     /// Additional environment variables for this check (merged with global env)
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_env")]
+    #[schemars(with = "EnvSchema")]
     pub env: std::collections::HashMap<String, String>,
     /// Max runtime (`30s`, `10m`, `1h`); on expiry the process is killed and the
     /// check reports `TimedOut`. `None` = unbounded. Top-level `timeout:` fills it.
@@ -838,7 +965,8 @@ pub struct PreCommand {
     #[serde(default)]
     pub host: bool,
     /// Additional environment variables for this command (merged with global env)
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_env")]
+    #[schemars(with = "EnvSchema")]
     pub env: std::collections::HashMap<String, String>,
     /// Max runtime; expiry fails the pre-command (handled per `on_failure`).
     /// `None` = unbounded.
@@ -968,12 +1096,14 @@ fn check_version(version: u32) -> std::result::Result<(), String> {
 pub const LOCAL_CONFIG_FILE: &str = "ci-tui.local.yaml";
 
 /// Allowed shape of [`LOCAL_CONFIG_FILE`]: personal settings only, same
-/// paths as in the config. The [`applicable_overrides`] are serialized back
-/// to YAML and merged into the config's by [`merge_yaml`] before parsing,
-/// so mode rules still apply; `notify` is set on the parsed config.
+/// paths as in the config. The [`applicable_overrides`] are applied onto the
+/// config parsed from its text as written ([`Self::apply_to`]); their YAML
+/// merged into the config's ([`validate_merged`]) is parsed only so the mode
+/// rules of `RawDockerConfig` still apply. `notify` is set on the config.
 //
-// Alternative: apply the fields onto the parsed config; rejected, it would
-// repeat the docker mode rules of `RawDockerConfig`.
+// Alternative: use the config parsed from the merged YAML; rejected, the
+// merge goes through a `Value`, which rewrites plain scalars of the config
+// (`1.10` → `1.1`, #311).
 #[derive(Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct LocalOverrides {
@@ -987,21 +1117,63 @@ struct LocalOverrides {
     notify: Option<bool>,
 }
 
+impl LocalOverrides {
+    /// Apply onto `config`: `max_parallel`, and its runner's section,
+    /// `docker.service` / `docker.env` or `local.env` (env: local wins per
+    /// key). The other runner's section is ignored, as in the config.
+    fn apply_to(&self, config: &mut CiConfig) {
+        config.max_parallel = self.max_parallel.or(config.max_parallel);
+        match &mut config.runner {
+            ExecTarget::Docker(docker) => self.docker.iter().for_each(|d| d.apply_to(docker)),
+            ExecTarget::Local(local) => {
+                let env = self.local.as_ref().and_then(|l| l.env.as_ref());
+                local.env.extend(env.into_iter().flatten().map(clone_entry));
+            }
+        }
+    }
+}
+
+/// Owned copy of an env entry
+fn clone_entry((key, value): (&String, &String)) -> (String, String) {
+    (key.clone(), value.clone())
+}
+
 /// `docker:` keys of [`LocalOverrides`]
 #[derive(PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct DockerOverrides {
     #[serde(skip_serializing_if = "Option::is_none")]
     service: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_env_override",
+        skip_serializing_if = "Option::is_none"
+    )]
     env: Option<IndexMap<String, String>>,
+}
+
+impl DockerOverrides {
+    /// Apply onto `docker`; `service` only in compose mode (with
+    /// `docker.image` it is rejected by [`validate_merged`])
+    fn apply_to(&self, docker: &mut DockerConfig) {
+        if let (Some(service), DockerMode::Compose(compose)) = (&self.service, &mut docker.mode) {
+            compose.service.clone_from(service);
+        }
+        docker
+            .env
+            .extend(self.env.iter().flatten().map(clone_entry));
+    }
 }
 
 /// `local:` keys of [`LocalOverrides`]
 #[derive(PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct EnvOverrides {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_env_override",
+        skip_serializing_if = "Option::is_none"
+    )]
     env: Option<IndexMap<String, String>>,
 }
 
@@ -1065,12 +1237,15 @@ fn applicable_overrides(content: &str, local: LocalOverrides) -> Result<LocalOve
     })
 }
 
-/// `content` merged with `overrides`, parsed. Parsed from the text, not the
-/// value: `from_value` rejects plain scalars like `1` for string fields.
-fn parse_merged(content: &str, overrides: &LocalOverrides) -> Result<CiConfig> {
+/// Check that `content` merged with `overrides` parses (the mode rules,
+/// e.g. `docker.service` with `docker.image`); the result is dropped, see
+/// [`LocalOverrides`]. Parsed from the text, not the value: `from_value`
+/// rejects plain scalars like `1` for string fields.
+fn validate_merged(content: &str, overrides: &LocalOverrides) -> Result<()> {
     let mut merged: serde_yaml::Value = serde_yaml::from_str(content)?;
     merge_yaml(&mut merged, serde_yaml::to_value(overrides)?);
-    Ok(serde_yaml::from_str(&serde_yaml::to_string(&merged)?)?)
+    serde_yaml::from_str::<CiConfig>(&serde_yaml::to_string(&merged)?)?;
+    Ok(())
 }
 
 /// Load configuration from a YAML file, merged with the
@@ -1094,11 +1269,10 @@ pub fn load_config(path: &Path) -> Result<CiConfig> {
         .unwrap_or_default();
     let notify = local.notify;
     let overrides = applicable_overrides(&content, local).map_err(ConfigError)?;
-    // Merged only when something applies: the merge goes through a `Value`,
-    // which rewrites plain scalars (`1.10` → `1.1`, #311), while a file
-    // with nothing applicable hashes like none
+    // Only when something applies: a file with nothing applicable hashes
+    // like none
     if overrides != LocalOverrides::default() {
-        config = parse_merged(&content, &overrides)
+        validate_merged(&content, &overrides)
             .with_context(|| {
                 format!(
                     "Failed to parse config file: {} with overrides from {}",
@@ -1107,6 +1281,7 @@ pub fn load_config(path: &Path) -> Result<CiConfig> {
                 )
             })
             .map_err(ConfigError)?;
+        overrides.apply_to(&mut config);
     }
     config.notify = notify.unwrap_or(config.notify);
     config
@@ -3500,6 +3675,48 @@ checks:
         }
 
         #[test]
+        fn docker_overrides_ignored_under_local_runner() {
+            let base = format!(
+                "{HEAD}runner: local\nlocal:\n  env: {{A: base}}\ndocker:\n  project_dir: .\n  shell: sh\n"
+            );
+            let local = "docker:\n  service: mine\n  env: {X: y}\n";
+            let config = load(&base, Some(local)).unwrap();
+            assert!(config.docker().is_none());
+            assert_eq!(env(config.runner.env()), [("A", "base")]);
+        }
+
+        #[test]
+        fn local_env_override_ignored_under_docker_runner() {
+            let config = load(&compose(), Some("local:\n  env: {X: y}\n")).unwrap();
+            let docker = config.docker().expect("docker runner");
+            assert_eq!(env(&docker.env), [("A", "base"), ("B", "base")]);
+        }
+
+        #[test]
+        fn wrong_mode_service_rejected_under_local_runner() {
+            // Ignored, but the mode rules still apply to the merged section
+            let base = format!("{HEAD}runner: local\ndocker:\n  image: img\n  shell: sh\n");
+            let err = load(&base, Some("docker:\n  service: app\n")).unwrap_err();
+            assert_eq!(crate::exit::code_for(&err), crate::exit::CONFIG_ERROR);
+            let msg = format!("{err:#}");
+            assert!(msg.contains("`docker.service` is not allowed"), "{msg}");
+            assert!(msg.contains(LOCAL_CONFIG_FILE), "{msg}");
+        }
+
+        #[test]
+        fn overrides_keep_plain_scalars_as_written() {
+            // Applying overrides must not round-trip the config through a
+            // `Value` (would turn `1.10` into `1.1`, #311)
+            let base = format!(
+                "{BASE}runner: local\nlocal:\n  env: {{1.10: original}}\nchecks:\n  g:\n    checks:\n      c:\n        name: C\n        command: 'true'\n        env: {{V: 1.10}}\n"
+            );
+            let config = load(&base, Some("max_parallel: 1\n")).unwrap();
+            assert_eq!(env(config.runner.env()), [("1.10", "original")]);
+            assert_eq!(config.checks["g"].checks["c"].env["V"], "1.10");
+            assert_eq!(config.max_parallel, NonZeroUsize::new(1));
+        }
+
+        #[test]
         fn plain_scalars_still_parse_as_strings() {
             // Edge case: unquoted int / bool where the config wants strings
             let base = format!(
@@ -3643,6 +3860,134 @@ checks:
             let env = load(&base, None).unwrap().docker().unwrap().env.clone();
             assert_eq!(env["V"], "1.10");
             assert_eq!(env["W"], "010");
+        }
+
+        /// Edge case: base config without `checks:` (each case adds its own)
+        const BASE: &str =
+            "version: 2\ngit:\n  base_branch: main\n  fallback_branch: HEAD~1\nfile_patterns: {}\n";
+
+        /// Keys that can never be env entries, as YAML double-quoted scalars
+        /// (the same text as their Debug form in errors)
+        const BAD_KEYS: [&str; 3] = ["\"\"", "\"A=B\"", "\"A\\0B\""];
+
+        /// Assert `err` is a config error naming `location` (serde path of
+        /// the map's parent), `what`, `file` and a line
+        fn assert_env_error(err: &anyhow::Error, location: &str, what: &str, file: &str) {
+            assert_eq!(crate::exit::code_for(err), crate::exit::CONFIG_ERROR);
+            let msg = format!("{err:#}");
+            assert!(msg.contains(&format!("{location}: `env`: ")), "{msg}");
+            assert!(msg.contains(what), "{msg}");
+            assert!(msg.contains(file), "{msg}");
+            assert!(msg.contains(" line "), "{msg}");
+        }
+
+        #[rstest]
+        #[case::local_env("runner: local\nlocal:\n  env: {K: x}\nchecks: {}\n", "local")]
+        #[case::local_env_of_docker_runner(
+            "docker:\n  project_dir: .\n  shell: sh\nlocal:\n  env: {K: x}\nchecks: {}\n",
+            "local"
+        )]
+        #[case::docker_env(
+            "docker:\n  project_dir: .\n  shell: sh\n  env: {K: x}\nchecks: {}\n",
+            "docker"
+        )]
+        #[case::docker_env_of_local_runner(
+            "runner: local\ndocker:\n  image: img\n  shell: sh\n  env: {K: x}\nchecks: {}\n",
+            "docker"
+        )]
+        #[case::check_env(
+            "runner: local\nchecks:\n  g:\n    checks:\n      c:\n        name: C\n        command: 'true'\n        env: {K: x}\n",
+            "checks.g.checks.c"
+        )]
+        #[case::pre_command_env(
+            "runner: local\nchecks:\n  g:\n    pre_commands:\n      - name: a\n        command: 'true'\n      - name: b\n        command: 'true'\n        env: {Z: y, K: x}\n    checks: {}\n",
+            "checks.g.pre_commands[1]"
+        )]
+        fn bad_env_key_rejected_naming_config_file(
+            #[case] rest: &str,
+            #[case] location: &str,
+            #[values(BAD_KEYS[0], BAD_KEYS[1], BAD_KEYS[2])] key: &str,
+        ) {
+            let base = format!("{BASE}{}", rest.replace('K', key));
+            let err = load(&base, None).expect_err("bad env key rejected");
+            assert_env_error(&err, location, &format!("key {key}"), "ci-tui.yaml");
+        }
+
+        #[test]
+        fn bad_env_key_in_config_file_does_not_blame_local_file() {
+            let base =
+                format!("{BASE}runner: local\nlocal:\n  env: {{\"A=B\": x}}\nchecks: {{}}\n");
+            let err = load(&base, Some("notify: true\n")).expect_err("bad env key rejected");
+            assert_env_error(&err, "local", "key \"A=B\"", "ci-tui.yaml");
+            assert!(!format!("{err:#}").contains(LOCAL_CONFIG_FILE), "{err:#}");
+        }
+
+        #[rstest]
+        #[case::docker_env(compose(), "docker:\n  env: {K: x}\n", "docker")]
+        #[case::local_env(local_runner(), "local:\n  env: {K: x}\n", "local")]
+        #[case::ignored_docker_env(local_runner(), "docker:\n  env: {K: x}\n", "docker")]
+        fn bad_env_key_in_local_file_rejected_naming_it(
+            #[case] base: String,
+            #[case] local: &str,
+            #[case] location: &str,
+            #[values(BAD_KEYS[0], BAD_KEYS[1], BAD_KEYS[2])] key: &str,
+        ) {
+            let local = local.replace('K', key);
+            let err = load(&base, Some(&local)).expect_err("bad env key rejected");
+            assert_env_error(&err, location, &format!("key {key}"), LOCAL_CONFIG_FILE);
+        }
+
+        #[rstest]
+        #[case::config_file(
+            format!("{BASE}runner: local\nchecks:\n  g:\n    checks:\n      c:\n        name: C\n        command: 'true'\n        env: {{A: \"x\\0y\"}}\n"),
+            None,
+            "checks.g.checks.c",
+            "ci-tui.yaml"
+        )]
+        #[case::local_file(
+            compose(),
+            Some("docker:\n  env: {A: \"x\\0y\"}\n"),
+            "docker",
+            LOCAL_CONFIG_FILE
+        )]
+        fn nul_in_env_value_rejected_naming_key(
+            #[case] base: String,
+            #[case] local: Option<&str>,
+            #[case] location: &str,
+            #[case] file: &str,
+        ) {
+            let err = load(&base, local).expect_err("NUL value rejected");
+            assert_env_error(&err, location, "value of key \"A\" contains NUL", file);
+        }
+
+        #[rstest]
+        #[case::config_file(
+            format!("{BASE}runner: local\nlocal:\n  env: {{1: first, \"1\": second}}\nchecks: {{}}\n"),
+            None,
+            "ci-tui.yaml"
+        )]
+        #[case::local_file(
+            local_runner(),
+            Some("local:\n  env: {1: a, \"1\": b}\n"),
+            LOCAL_CONFIG_FILE
+        )]
+        fn env_keys_equal_as_strings_rejected(
+            #[case] base: String,
+            #[case] local: Option<&str>,
+            #[case] file: &str,
+        ) {
+            // `1` and `"1"` are different YAML keys, the same env key
+            let err = load(&base, local).expect_err("duplicate env key rejected");
+            assert_env_error(&err, "local", "duplicate entry with key \"1\"", file);
+        }
+
+        #[test]
+        fn non_identifier_env_keys_load() {
+            // Guard: anything an env entry can hold stays valid
+            let keys = "{A.B: x, A-B: x, 1A: x, \"-A\": x, A B: x, ü: x, \"K'$(x)\": x}";
+            let base = format!("{HEAD}runner: local\nlocal:\n  env: {keys}\n");
+            let config = load(&base, Some(&format!("local:\n  env: {keys}\n"))).unwrap();
+            assert_eq!(config.runner.env().len(), 7);
         }
 
         #[rstest]

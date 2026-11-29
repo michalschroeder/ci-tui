@@ -493,18 +493,8 @@ pub fn append_output(buf: &mut String, chunk: &str, max_lines: usize) {
     *buf = format!("{}\n{}", truncation_marker(dropped + drop), &body[cut..]);
 }
 
-/// True if `key` is a valid environment variable identifier: `[A-Za-z_][A-Za-z0-9_]*`.
-fn is_valid_env_key(key: &str) -> bool {
-    let mut chars = key.chars();
-    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-/// Build a docker exec command with environment variables.
-///
-/// Values are single-quoted (with `'` escaped) to survive the outer shell.
-/// Keys cannot be quoted in `-e KEY=...`, so keys that are not valid env
-/// identifiers are skipped entirely to prevent shell injection.
+/// Build a docker exec command with environment variables: `docker exec
+/// [-e 'K=V' ...] <container> <shell> -c '<cmd>'` (see [`env_assignments`]).
 pub fn build_docker_exec_command(
     container_name: &str,
     env: &HashMap<String, String>,
@@ -523,12 +513,13 @@ pub fn build_docker_exec_command(
     )
 }
 
-/// `KEY='VALUE'` for each valid env key; invalid keys are skipped (unquotable
-/// → shell injection). Values are single-quoted with `'` escaped.
+/// `'KEY=VALUE'` for each env entry: the whole assignment single-quoted, so
+/// any key reaches the command (`A.B`, `1A`, `-A`; the shell running it
+/// may still drop non-identifier names) and no key or value is shell
+/// syntax. Keys that can never be env entries (empty, `=`, NUL) are
+/// rejected at load (`config::deserialize_env`).
 fn env_assignments(env: &HashMap<String, String>) -> impl Iterator<Item = String> + '_ {
-    env.iter()
-        .filter(|(k, _)| is_valid_env_key(k))
-        .map(|(k, v)| format!("{k}={}", single_quote(v)))
+    env.iter().map(|(k, v)| single_quote(&format!("{k}={v}")))
 }
 
 /// Always single-quote `s` for POSIX shells (`'` escaped as `'\''`).
@@ -559,7 +550,7 @@ fn process_token() -> &'static str {
 }
 
 /// `docker run` of `image.image` (plain-image mode): `docker run --rm --name
-/// <name> [-v mount] [--user <user>] [-e K='V' ...] -w <work_dir> <image>
+/// <name> [-v mount] [--user <user>] [-e 'K=V' ...] -w <work_dir> <image>
 /// <shell> -c '<cmd>'`.
 /// `name` lets cancel/timeout `docker kill` the container.
 pub fn build_docker_run_command(
@@ -581,7 +572,7 @@ pub fn build_docker_run_command(
 
 /// `docker compose run` of `service` (compose mode, no running container):
 /// `docker compose --project-directory <project_dir> run --rm -T --name <name>
-/// [-e K='V' ...] <service> <shell> -c '<cmd>'`. Compose supplies the
+/// [-e 'K=V' ...] <service> <shell> -c '<cmd>'`. Compose supplies the
 /// service's image, volumes and working_dir; `name` lets cancel/timeout
 /// `docker kill` the container.
 pub fn build_compose_run_command(
@@ -1698,10 +1689,9 @@ pub async fn run_check_with_command_with_executor(
     .await
 }
 
-/// Build a host-local command: optional `env K='V'...` prefix + `shell -c` wrapper.
-///
-/// Invalid env keys are skipped (unquotable → shell injection), as in
-/// [`build_docker_exec_command`].
+/// Build a host-local command: optional `env -- 'K=V' ...` prefix (see
+/// [`env_assignments`]) + `shell -c` wrapper. `--` ends `env`'s options, so
+/// a key starting with `-` is an assignment, not an option.
 fn build_local_command(
     local: &crate::config::LocalConfig,
     env: &HashMap<String, String>,
@@ -1711,7 +1701,7 @@ fn build_local_command(
     let prefix = if env_flags.is_empty() {
         String::new()
     } else {
-        format!("env {env_flags}")
+        format!("env -- {env_flags}")
     };
     format!("{}{} -c {}", prefix, local.shell, single_quote(command))
 }
@@ -1744,15 +1734,15 @@ mod tests {
         let local = crate::config::LocalConfig::default();
         let env = HashMap::from([("APP_ENV".to_string(), "it's".to_string())]);
         let cmd = build_local_command(&local, &env, "echo 'hi'");
-        assert_eq!(cmd, "env APP_ENV='it'\\''s' bash -c 'echo '\\''hi'\\'''");
+        assert_eq!(cmd, "env -- 'APP_ENV=it'\\''s' bash -c 'echo '\\''hi'\\'''");
     }
 
     #[test]
-    fn test_build_local_command_skips_invalid_env_keys() {
+    fn test_build_local_command_dash_key_after_double_dash() {
         let local = crate::config::LocalConfig::default();
-        let env = HashMap::from([("BAD;rm -rf /".to_string(), "x".to_string())]);
+        let env = HashMap::from([("-A".to_string(), "x".to_string())]);
         let cmd = build_local_command(&local, &env, "ls");
-        assert_eq!(cmd, "bash -c 'ls'");
+        assert_eq!(cmd, "env -- '-A=x' bash -c 'ls'");
     }
 
     #[test]
@@ -1841,8 +1831,8 @@ mod tests {
     }
 
     #[test]
-    fn test_build_docker_run_command_skips_invalid_env_keys() {
-        let env = HashMap::from([("BAD;rm -rf /".to_string(), "x".to_string())]);
+    fn test_build_docker_run_command_with_env() {
+        let env = HashMap::from([("APP_ENV".to_string(), "ci".to_string())]);
         let cmd = build_docker_run_command(
             &image_config("img", None),
             "bash",
@@ -1850,8 +1840,10 @@ mod tests {
             "ls",
             "ci-tui-test-1",
         );
-        assert!(!cmd.contains("BAD"), "got: {cmd}");
-        assert!(!cmd.contains(" -e "), "got: {cmd}");
+        assert_eq!(
+            cmd,
+            "docker run --rm --name ci-tui-test-1 -e 'APP_ENV=ci' -w /app img bash -c 'ls'"
+        );
     }
 
     #[rstest::rstest]
@@ -1950,7 +1942,7 @@ mod tests {
             cmd.command,
             format!(
                 "docker compose --project-directory ./infra run --rm -T --name {name} \
-                 -e APP_ENV='ci' worker bash -c 'ls'"
+                 -e 'APP_ENV=ci' worker bash -c 'ls'"
             )
         );
     }

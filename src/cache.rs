@@ -1,7 +1,8 @@
 //! Result cache: skip checks whose inputs are unchanged since their last
 //! passing run (shown as "cached ✓"; `--no-cache` turns reads off).
 //!
-//! Key per check ([`stamp_keys`], run by `select_checks`): check id +
+//! Key per check ([`stamp_keys`], run by `select_checks`): key scheme
+//! version ([`KEY_VERSION`]) + check id +
 //! resolved command + content of its `{files}` (plus the changed source
 //! files behind its test discovery, so editing only the source re-runs its
 //! tests, the `file_pattern` matches `files_filter` dropped, so editing
@@ -52,6 +53,11 @@ const CACHE_DIR: &str = "ci-tui";
 const CACHE_FILE: &str = "results.json";
 /// Lock file inside [`CACHE_DIR`], held while a change is applied
 const LOCK_FILE: &str = "results.lock";
+/// Version of how keys are computed and of what a pass means, mixed into
+/// every key. Bump when how commands are built or run changes: a pass an
+/// older build recorded may not hold for this one, so its entries must stop
+/// matching (1: env keys like `A.B` reach commands, #318; before, unversioned)
+const KEY_VERSION: u32 = 1;
 
 /// Result cache key of a check ([`CheckToRun::cache_key`]), with what it
 /// takes to recompute it when the run finishes
@@ -184,7 +190,13 @@ fn key_value(
         return None;
     }
     let mut hasher = DefaultHasher::new();
-    (check.id(), &check.resolved_command, config_hash).hash(&mut hasher);
+    (
+        KEY_VERSION,
+        check.id(),
+        &check.resolved_command,
+        config_hash,
+    )
+        .hash(&mut hasher);
     for path in inputs {
         (path, hash(path)?).hash(&mut hasher);
     }
@@ -650,6 +662,25 @@ checks:
         assert!(cache_at(path.clone()).is_fresh(&lint));
         let no_cache = ResultCache::at(path, false);
         assert!(!no_cache.is_fresh(&lint), "--no-cache");
+    }
+
+    #[test]
+    fn pass_keyed_without_key_version_is_not_served() {
+        // A pass an older build recorded (e.g. one dropping env keys like
+        // `A.B`, #318) must not count for the current one
+        let dir = root();
+        let path = dir.path().join("git/ci-tui/results.json");
+        let lint = keyed("lint", "lint a.rs", dir.path());
+        let mut unversioned = DefaultHasher::new();
+        (lint.id(), &lint.resolved_command, 1u64).hash(&mut unversioned);
+        for input in inputs(&lint, &[], dir.path()) {
+            (&input, input_hash(&input, false).unwrap()).hash(&mut unversioned);
+        }
+        let stored = HashMap::from([("lint", unversioned.finish())]);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+
+        assert!(!cache_at(path).is_fresh(&lint));
     }
 
     /// A not-run failure (a failed pre-command blocked the check, simple
