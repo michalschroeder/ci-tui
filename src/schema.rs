@@ -48,7 +48,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ci-tui.yaml");
         std::fs::write(&path, yaml).unwrap();
-        crate::commands::validate(&path).map_err(|e| format!("{e:#}"))
+        crate::commands::validate(&path)
+            .map(drop)
+            .map_err(|e| format!("{e:#}"))
     }
 
     #[test]

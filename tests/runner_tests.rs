@@ -948,6 +948,8 @@ mod check_runner_tests {
         assert!(events.iter().any(|e| matches!(e, RunnerEvent::AllFinished)));
     }
 
+    /// Guard: a host pre-command with no env at all (no `docker.env`, no
+    /// own `env`) runs as written
     #[tokio::test]
     async fn run_checks_host_pre_command_runs_raw_command() {
         let mut mock = MockCommandExecutor::new();
@@ -1003,6 +1005,90 @@ mod check_runner_tests {
             !has_check_started,
             "Check should not start after host pre-command failure"
         );
+    }
+
+    /// Commands the executor got, in order, when `config` runs check
+    /// `clippy` of group `lint` (its pre-commands first)
+    async fn executed_commands(config: ci_tui::config::CiConfig) -> Vec<String> {
+        let executor = Arc::new(common::ConcurrencyExecutor::default());
+        let runner = CheckRunner::with_executor(config, Path::new("/tmp"), executor.clone());
+        let (tx, rx) = tokio::sync::mpsc::channel(100);
+        let checks = vec![make_widget_check("clippy", "lint", "Clippy", false)];
+        run_collecting(runner.run_checks(checks, tx), rx).await;
+        executor.executed()
+    }
+
+    /// `builder` plus group `lint`: pre-command `a && b` with `host: true`
+    /// and `own` as its `env`, then check `clippy`
+    fn host_pre_command(builder: ConfigBuilder, own: &[(&str, &str)]) -> ci_tui::config::CiConfig {
+        let mut builder = builder.with_host_pre_command("lint", "host-warmup", "a && b");
+        for (key, value) in own {
+            builder = builder.with_pre_command_env("lint", key, value);
+        }
+        let check = common::configs::CheckBuilder::new("Clippy", "cargo clippy").build();
+        builder.with_check("lint", "clippy", check).build()
+    }
+
+    /// A docker-mode host pre-command gets `docker.env` with its own
+    /// `env` on top (own wins per key, other global keys kept), the whole
+    /// command wrapped in `exec env -- .. sh -c` so `a && b` both see it;
+    /// compose and plain-image mode alike
+    #[rstest]
+    #[case::own_env(ConfigBuilder::new(), &[("P", "own")], &["'P=own'"])]
+    #[case::global_env(ConfigBuilder::new().with_docker_env("G", "global"), &[], &["'G=global'"])]
+    #[case::own_wins(
+        ConfigBuilder::new().with_docker_env("K", "global").with_docker_env("G", "global"),
+        &[("K", "own")],
+        &["'G=global'", "'K=own'"]
+    )]
+    #[case::image_own_env(ConfigBuilder::new().with_image("img"), &[("P", "own")], &["'P=own'"])]
+    #[case::image_global_env(
+        ConfigBuilder::new().with_image("img").with_docker_env("G", "global"),
+        &[],
+        &["'G=global'"]
+    )]
+    #[tokio::test]
+    async fn docker_host_pre_command_gets_env(
+        #[case] builder: ConfigBuilder,
+        #[case] own: &[(&str, &str)],
+        #[case] assignments: &[&str],
+    ) {
+        let executed = executed_commands(host_pre_command(builder, own)).await;
+        let rest = executed[0].strip_prefix("exec env -- ");
+        let rest = rest.unwrap_or_else(|| panic!("not an env command: {}", executed[0]));
+        let wrapped = rest.strip_suffix(r#" "$(command -v sh)" -c 'a && b'"#);
+        let env = wrapped.unwrap_or_else(|| panic!("command not wrapped: {}", executed[0]));
+        // Map order is not fixed; values here hold no spaces
+        let mut env: Vec<&str> = env.split(' ').collect();
+        env.sort_unstable();
+        assert_eq!(env, assignments);
+    }
+
+    /// Under `runner: local`, `host: true` changes nothing: the
+    /// pre-command runs like one without it (`local.shell -c`, `local.env`
+    /// with its own `env` on top)
+    #[rstest]
+    #[case::own_env(&[], &[("P", "own")], "'P=own'")]
+    #[case::global_env(&[("G", "global")], &[], "'G=global'")]
+    #[case::own_wins(&[("K", "global")], &[("K", "own")], "'K=own'")]
+    #[tokio::test]
+    async fn local_host_pre_command_runs_like_any_pre_command(
+        #[case] global: &[(&str, &str)],
+        #[case] own: &[(&str, &str)],
+        #[case] assignment: &str,
+    ) {
+        let mut config = host_pre_command(ConfigBuilder::new(), own);
+        let env = global.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+        config.runner = ci_tui::config::ExecTarget::Local(ci_tui::config::LocalConfig {
+            env: env.collect(),
+            ..Default::default()
+        });
+        let host = executed_commands(config.clone()).await;
+        config.checks["lint"].pre_commands[0].host = false;
+        let plain = executed_commands(config).await;
+
+        assert_eq!(host[0], format!("env -- {assignment} bash -c 'a && b'"));
+        assert_eq!(host[0], plain[0], "host: true must not change the command");
     }
 
     #[tokio::test]

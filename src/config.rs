@@ -1192,7 +1192,9 @@ pub struct PreCommand {
     /// `docker.image` or `runner: local`)
     #[serde(default, deserialize_with = "strict::option")]
     pub service: Option<String>,
-    /// If true, run command directly on host instead of inside Docker
+    /// If true, run command directly on the host (`sh -c`) instead of inside
+    /// Docker, with `docker.env` and this pre-command's `env`. No effect with
+    /// `runner: local` (load warning)
     #[serde(default)]
     pub host: bool,
     /// Additional environment variables for this command (merged with global env)
@@ -1309,6 +1311,12 @@ fn reject_services(
         }
     }
     Ok(())
+}
+
+/// Warning for pre-command `i` of group `g` setting `host: true` under
+/// `runner: local`, see [`CiConfig::host_pre_command_warnings`]
+fn host_ignored_warning(g: &str, i: usize) -> String {
+    format!("`{g}.pre_commands[{i}]` sets `host: true`, which has no effect with `runner: local`")
 }
 
 /// Error unless `version` is [`SUPPORTED_VERSION`]
@@ -1644,6 +1652,25 @@ impl CiConfig {
             ExecTarget::Docker(docker) => Some(docker),
             ExecTarget::Local(_) => None,
         }
+    }
+
+    /// One non-fatal warning per pre-command setting `host: true` under
+    /// `runner: local`, where every command already runs on the host
+    /// (`local.shell` + `local.env`), so `host` has no effect; none in
+    /// docker mode. `main` takes them before `--only` / `--group` narrowing.
+    pub fn host_pre_command_warnings(&self) -> Vec<String> {
+        if self.docker().is_some() {
+            return Vec::new();
+        }
+        let warnings = self.groups().flat_map(|(g, group)| {
+            group
+                .pre_commands
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.host)
+                .map(move |(i, _)| host_ignored_warning(g, i))
+        });
+        warnings.collect()
     }
 
     /// Check the schema version, then compile and cache every regex in
@@ -3374,6 +3401,37 @@ checks:
                 err.contains("pre_commands") && err.contains("runner: local"),
                 "got: {err}"
             );
+        }
+
+        /// [`LOCAL_MIN`] with `runner: local` replaced by `runner` and group
+        /// `g`: pre-commands `a` (no `host`), `b` (`host: true`), `c`
+        /// (`host: false`)
+        fn with_host_pre_commands(runner: &str) -> CiConfig {
+            let yaml = LOCAL_MIN.replace(
+                "checks: {}\n",
+                "checks:\n  g:\n    pre_commands:\n      - name: a\n        command: x\n      - name: b\n        command: x\n        host: true\n      - name: c\n        command: x\n        host: false\n    checks: {}\n",
+            );
+            let yaml = yaml.replace("runner: local\n", runner);
+            serde_yaml::from_str(&yaml).unwrap()
+        }
+
+        /// One warning per `host: true` pre-command under `runner: local`,
+        /// naming group and index
+        #[test]
+        fn test_local_mode_warns_host_pre_command() {
+            let config = with_host_pre_commands("runner: local\n");
+            let warnings = config.host_pre_command_warnings();
+            assert_eq!(warnings, [host_ignored_warning("g", 1)]);
+            assert!(
+                warnings[0].starts_with("`g.pre_commands[1]` sets `host: true`"),
+                "{warnings:?}"
+            );
+        }
+
+        #[test]
+        fn test_docker_mode_host_pre_command_no_warning() {
+            let config = with_host_pre_commands("docker:\n  project_dir: .\n  shell: bash\n");
+            assert!(config.host_pre_command_warnings().is_empty());
         }
     }
 

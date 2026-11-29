@@ -172,9 +172,9 @@ docker:
 
 ## Environment Variable Keys
 
-Every `env` map (`docker.env`, `local.env`, check and pre-command `env`, and those in `ci-tui.local.yaml`) accepts any non-empty key without `=` or a NUL character, with any string value without a NUL character, whatever the `runner`; a key given twice is rejected too, also as `1` and `"1"` (the same env key). Anything else fails the load (exit 2), naming the file, where the map is (e.g. ``checks.<group>.checks.<id>: `env` ``, with the line) and the key. Keys need not be shell identifiers: `A.B`, `A-B`, `1A`, `-A` or `A B` are passed to the command as written. Each `KEY=value` is single-quoted as a whole (`env -- 'K=V' <shell> -c ...` locally, `docker ... -e 'K=V' ...`), so no key or value can inject shell syntax. Pre-commands with `host: true` get no env at all (until #314).
+Every `env` map (`docker.env`, `local.env`, check and pre-command `env`, and those in `ci-tui.local.yaml`) accepts any non-empty key without `=` or a NUL character, with any string value without a NUL character, whatever the `runner`; a key given twice is rejected too, also as `1` and `"1"` (the same env key). Anything else fails the load (exit 2), naming the file, where the map is (e.g. ``checks.<group>.checks.<id>: `env` ``, with the line) and the key. Keys need not be shell identifiers: `A.B`, `A-B`, `1A`, `-A` or `A B` are passed to the command as written. Each `KEY=value` is single-quoted as a whole (`env -- 'K=V' <shell> -c ...` locally, `exec env -- 'K=V' <host sh> -c ...` for docker-mode `host: true` pre-commands, `docker ... -e 'K=V' ...`), so no key or value can inject shell syntax.
 
-Whether a non-identifier key reaches the tool depends on the shell that runs the command (`local.shell` / `docker.shell`): bash and Alpine's busybox `ash` keep such variables, but dash (`/bin/sh` on Debian / Ubuntu) and some busybox builds drop them before running the command. With such a shell, those keys never reach the tool: use bash or a key that is an identifier.
+Whether a non-identifier key reaches the tool depends on the shell that runs the command (`local.shell` / `docker.shell`; for a docker-mode `host: true` pre-command always the host's `sh`, whatever `docker.shell`): bash and Alpine's busybox `ash` keep such variables, but dash (`/bin/sh` on Debian / Ubuntu) and some busybox builds drop them before running the command. With such a shell, those keys never reach the tool: use bash or a key that is an identifier (for a host pre-command where `sh` is dash, only an identifier key works).
 
 ## Git Configuration
 
@@ -700,13 +700,13 @@ checks:
 - Config error in plain-image mode (`docker.image`) and with `runner: local`
 
 **`host`** (default: `false`)
-- If `true`, runs the command directly on the host machine via `sh -c` instead of in Docker
+- If `true`, runs the command directly on the host machine via `sh -c` instead of in Docker, with `docker.env` and the pre-command's own `env` on top (`exec env -- 'K=V' ... "$(command -v sh)" -c '<command>'`, so every command of `a && b` sees them; `sh` is found with ci-tui's `PATH`, so a container `PATH` in `docker.env` still starts it, and the script sees that `PATH`)
 - When `true`, `service` is ignored
+- No effect with `runner: local` (every command already runs on the host, with `local.shell` and `local.env`); the load warns about it (stderr, also from `validate`; in-app in the TUI), naming the pre-command (`` `<group>.pre_commands[<i>]` ``)
 
 **`env`** (optional)
 - Additional environment variables (string values: quote `"8080"`, `"true"`, `""`)
 - Merged over `docker.env` / `local.env` (the pre-command's value wins per key)
-- Not applied with `host: true`: such a pre-command gets neither its own `env` nor the global one (until #314)
 - Keys: see [Environment Variable Keys](#environment-variable-keys)
 
 **`timeout`** (optional)
