@@ -292,11 +292,12 @@ async fn run() -> Result<i32> {
     }
 
     // Run fix mode if requested; passing fixes are verified against the
-    // selected checks
+    // selected checks (a filter changes the no-fix message)
     if cli.fix {
         let verify = (!cli.no_verify).then_some(checks_to_run);
-        let fix = succeeded(fix::run(config, changed_files, exec_root, verify));
-        return interruptible(fix).await;
+        let filtered = filter_notice.is_some();
+        let fix = fix::run(config, changed_files, exec_root, verify, filtered);
+        return interruptible(succeeded(fix)).await;
     }
 
     if simple_mode {

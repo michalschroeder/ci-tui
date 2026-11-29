@@ -37,6 +37,9 @@ use std::time::Instant;
 /// Summary of a fix run — consumed by `run` (prints + exits) or by tests.
 #[derive(Debug, Clone, Default)]
 pub struct FixSummary {
+    /// Checks with a `fix_command` in the config (after `--only` /
+    /// `--group`), whether their fix ran or not
+    pub fix_checks: usize,
     pub fix_count: usize,
     pub pass_count: usize,
     pub fail_count: usize,
@@ -83,6 +86,7 @@ pub async fn run_with_executor(
         executor: executor.as_ref(),
     };
     let mut summary = FixSummary {
+        fix_checks: count_fix_checks(&config),
         verify: verify.is_some(),
         ..FixSummary::default()
     };
@@ -101,12 +105,14 @@ pub async fn run_with_executor(
 }
 
 /// Run fix commands for all checks with fix_command defined, verifying
-/// passing ones against `verify` (see [`run_with_executor`])
+/// passing ones against `verify` (see [`run_with_executor`]). `filtered`:
+/// `--only` / `--group` narrowed `config` (worded in the no-fix message).
 pub async fn run(
     config: CiConfig,
     changed_files: ChangedFiles,
     project_root: PathBuf,
     verify: Option<Vec<CheckToRun>>,
+    filtered: bool,
 ) -> Result<()> {
     cprintln!(
         "\x1b[1mFix Mode\x1b[0m - {} vs {}",
@@ -119,7 +125,10 @@ pub async fn run(
     let summary = run_with_executor(config, changed_files, project_root, verify, executor).await?;
 
     if summary.fix_count == 0 {
-        cprintln!("\x1b[33mNo fix commands found in config.\x1b[0m");
+        cprintln!(
+            "\x1b[33m{}\x1b[0m",
+            no_fix_message(summary.fix_checks, filtered)
+        );
         return Ok(());
     }
 
@@ -130,6 +139,26 @@ pub async fn run(
     }
 
     Ok(())
+}
+
+/// Why no fix command ran: the config (`filtered`: the checks `--only` /
+/// `--group` selected) has none, or none of its `fix_checks` checks with
+/// one had a changed file for its `{files}`
+fn no_fix_message(fix_checks: usize, filtered: bool) -> String {
+    match (fix_checks, filtered) {
+        (0, false) => "No fix commands in config.".to_string(),
+        (0, true) => "No fix commands in the selected checks.".to_string(),
+        (n, _) => {
+            let checks = match n {
+                1 => "1 check".to_string(),
+                n => format!("{n} checks"),
+            };
+            format!(
+                "No fix commands apply to the changed files \
+                 ({checks} with a fix command, none matched)."
+            )
+        }
+    }
 }
 
 /// Colored summary line: fix counts, then verification counts when on
@@ -179,6 +208,14 @@ fn resolve_check_fix(
         return None;
     }
     Some(resolve_fix_command(fix_command, &matching_files))
+}
+
+/// Checks of `config` with a `fix_command`
+fn count_fix_checks(config: &CiConfig) -> usize {
+    config
+        .iter_checks()
+        .filter(|(_, _, check)| check.fix_command.is_some())
+        .count()
 }
 
 /// Whether fix mode would run any fix command
@@ -610,6 +647,36 @@ mod tests {
         assert_eq!(
             format_summary(&summary),
             "\x1b[33mAll 2 fixes passed, 1/2 verified, 1 warning in 0s\x1b[0m"
+        );
+    }
+
+    /// #325: no fix ran because the config, or the `--only` / `--group`
+    /// selection, has no fix command
+    #[rstest::rstest]
+    #[case::config(false, "No fix commands in config.")]
+    #[case::selection(true, "No fix commands in the selected checks.")]
+    fn test_no_fix_message_without_fix_commands(#[case] filtered: bool, #[case] expected: &str) {
+        assert_eq!(no_fix_message(0, filtered), expected);
+    }
+
+    /// #325: no fix ran because none of the checks with one matched a
+    /// change; filtered or not, they are counted (singular for one)
+    #[rstest::rstest]
+    #[case::one(1, false, "1 check")]
+    #[case::one_filtered(1, true, "1 check")]
+    #[case::many(3, false, "3 checks")]
+    #[case::many_filtered(2, true, "2 checks")]
+    fn test_no_fix_message_none_matched(
+        #[case] fix_checks: usize,
+        #[case] filtered: bool,
+        #[case] checks: &str,
+    ) {
+        assert_eq!(
+            no_fix_message(fix_checks, filtered),
+            format!(
+                "No fix commands apply to the changed files \
+                 ({checks} with a fix command, none matched)."
+            )
         );
     }
 
