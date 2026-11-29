@@ -88,6 +88,17 @@ fn list_warns_host_pre_command_of_narrowed_out_group() {
     assert!(!stdout.contains("host: true"), "{stdout}");
 }
 
+/// Console modes print the warning before changed-file detection: a git
+/// failure after the load (outside a repo) still shows it
+#[test]
+fn list_warns_host_pre_command_before_git_failure() {
+    let (_tmp, out) = run_config(&config(LOCAL), &["--list"]);
+
+    assert_code(&out, exit::ENV_ERROR);
+    let stderr = stderr(&out);
+    assert!(stderr.contains(WARNING), "{stderr}");
+}
+
 /// Guard: in docker mode `host: true` means something, no warning
 #[test]
 fn validate_docker_mode_host_pre_command_no_warning() {

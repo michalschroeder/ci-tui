@@ -209,11 +209,18 @@ async fn run() -> Result<i32> {
 
     // Simple mode if stdout is not a terminal; a json / junit report implies it
     let simple_mode = cli.simple || report.writes_report() || !std::io::stdout().is_terminal();
+    // Console modes print notices and warnings on stderr, the TUI in-app
+    let console = cli.list || cli.fix || simple_mode;
 
-    // Load configuration (plus `ci-tui.local.yaml` overrides)
+    // Load configuration (plus `ci-tui.local.yaml` overrides). Its warnings
+    // name every group (taken before narrowing); console modes print them
+    // now, before anything that can fail (git, `--files`)
     let mut config = config::load_config(&config_path)?;
-    // Config warnings name every group, so they are taken before narrowing
-    let config_warnings = config.host_pre_command_warnings();
+    let mut warnings = config.host_pre_command_warnings();
+    if console {
+        print_warnings(&warnings);
+        warnings.clear();
+    }
 
     // --only / --group: narrow the config so every mode sees the same subset.
     // Unknown ids are a usage error (exit 2), like other bad flag values.
@@ -226,7 +233,6 @@ async fn run() -> Result<i32> {
 
     // Say checks were excluded: console modes on stderr (keeps --list stdout
     // clean), the TUI in its header.
-    let console = cli.list || cli.fix || simple_mode;
     let filter_notice = filter::describe(&cli.only, &cli.groups);
     if let Some(notice) = filter_notice.as_ref().filter(|_| console) {
         eprintln!("{notice}");
@@ -241,16 +247,12 @@ async fn run() -> Result<i32> {
         ExecTarget::Docker(_) => project_root.clone(),
     };
     let (changed_files, files_warnings) = changed_files(&cli, &config, &cwd, &exec_root)?;
-    // Console modes print config and `--files` warnings now (a failing
-    // Docker preflight must not hide them), the TUI shows them in-app, first
-    let early_warnings = [config_warnings, files_warnings].concat();
-    let mut warnings = match console {
-        true => {
-            print_warnings(&early_warnings);
-            Vec::new()
-        }
-        false => early_warnings,
-    };
+    // Console modes print `--files` warnings now (a failing Docker preflight
+    // must not hide them), the TUI shows them in-app, after the config's
+    match console {
+        true => print_warnings(&files_warnings),
+        false => warnings.extend(files_warnings),
+    }
 
     // Result cache: skips checks unchanged since their last pass (keys read
     // the files under `exec_root`, where all their paths resolve; disabled

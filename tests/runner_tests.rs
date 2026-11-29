@@ -1044,30 +1044,38 @@ mod check_runner_tests {
     }
 
     /// A docker-mode host pre-command gets `docker.env` with its own
-    /// `env` on top (own wins per key), the whole command wrapped in `env --
-    /// .. sh -c` so `a && b` both see it; compose and plain-image mode alike
+    /// `env` on top (own wins per key, other global keys kept), the whole
+    /// command wrapped in `exec env -- .. sh -c` so `a && b` both see it;
+    /// compose and plain-image mode alike
     #[rstest]
-    #[case::own_env(ConfigBuilder::new(), &[("P", "own")], "'P=own'")]
-    #[case::global_env(ConfigBuilder::new().with_docker_env("G", "global"), &[], "'G=global'")]
+    #[case::own_env(ConfigBuilder::new(), &[("P", "own")], &["'P=own'"])]
+    #[case::global_env(ConfigBuilder::new().with_docker_env("G", "global"), &[], &["'G=global'"])]
     #[case::own_wins(
-        ConfigBuilder::new().with_docker_env("K", "global"),
+        ConfigBuilder::new().with_docker_env("K", "global").with_docker_env("G", "global"),
         &[("K", "own")],
-        "'K=own'"
+        &["'G=global'", "'K=own'"]
     )]
-    #[case::image_own_env(ConfigBuilder::new().with_image("img"), &[("P", "own")], "'P=own'")]
+    #[case::image_own_env(ConfigBuilder::new().with_image("img"), &[("P", "own")], &["'P=own'"])]
     #[case::image_global_env(
         ConfigBuilder::new().with_image("img").with_docker_env("G", "global"),
         &[],
-        "'G=global'"
+        &["'G=global'"]
     )]
     #[tokio::test]
     async fn docker_host_pre_command_gets_env(
         #[case] builder: ConfigBuilder,
         #[case] own: &[(&str, &str)],
-        #[case] assignment: &str,
+        #[case] assignments: &[&str],
     ) {
         let executed = executed_commands(host_pre_command(builder, own)).await;
-        assert_eq!(executed[0], format!("env -- {assignment} sh -c 'a && b'"));
+        let rest = executed[0].strip_prefix("exec env -- ");
+        let rest = rest.unwrap_or_else(|| panic!("not an env command: {}", executed[0]));
+        let wrapped = rest.strip_suffix(r#" "$(command -v sh)" -c 'a && b'"#);
+        let env = wrapped.unwrap_or_else(|| panic!("command not wrapped: {}", executed[0]));
+        // Map order is not fixed; values here hold no spaces
+        let mut env: Vec<&str> = env.split(' ').collect();
+        env.sort_unstable();
+        assert_eq!(env, assignments);
     }
 
     /// Under `runner: local`, `host: true` changes nothing: the
