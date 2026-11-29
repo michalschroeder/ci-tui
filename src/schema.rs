@@ -112,6 +112,234 @@ mod tests {
         assert!(!schema_errors(&yaml).is_empty(), "schema accepted:\n{yaml}");
     }
 
+    /// One step of a path into a config value
+    #[derive(Debug, Clone)]
+    enum Step {
+        /// That mapping key (`properties`)
+        Key(String),
+        /// Every value of a mapping (`additionalProperties`)
+        AnyValue,
+        /// Every item of a sequence (`items`)
+        AnyItem,
+    }
+
+    /// Path to a string value the schema types, and whether the schema also
+    /// constrains its text (`pattern`: a non-string may fail on that first)
+    struct StringPath {
+        steps: Vec<Step>,
+        patterned: bool,
+    }
+
+    impl std::fmt::Display for StringPath {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            for (i, step) in self.steps.iter().enumerate() {
+                match step {
+                    Step::Key(key) if i == 0 => write!(f, "{key}")?,
+                    Step::Key(key) => write!(f, ".{key}")?,
+                    Step::AnyValue => write!(f, ".*")?,
+                    Step::AnyItem => write!(f, "[*]")?,
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl StringPath {
+        /// Field the error must name: the last key (an item's list key);
+        /// `None` for a map value (named by the map key, e.g. `env.A`)
+        fn field(&self) -> Option<&str> {
+            match self.steps.last()? {
+                Step::AnyValue => None,
+                _ => self.steps.iter().rev().find_map(|step| match step {
+                    Step::Key(key) => Some(key.as_str()),
+                    _ => None,
+                }),
+            }
+        }
+
+        /// Why `load`, the load result of an integer at this path, is not
+        /// the strict rejection naming the field; `None` if it is
+        fn problem(&self, load: Result<(), String>) -> Option<String> {
+            let error = match load {
+                Ok(()) => return Some("loaded".to_string()),
+                Err(_) if self.patterned => return None,
+                Err(error) => error,
+            };
+            if !error.contains("expected a string") {
+                return Some(format!("not the strict error: {error}"));
+            }
+            let field = self.field()?;
+            let named = [
+                format!("{field}:"),
+                format!("{field}["),
+                format!("`{field}`"),
+            ]
+            .iter()
+            .any(|name| error.contains(name.as_str()));
+            (!named).then(|| format!("does not name `{field}`: {error}"))
+        }
+    }
+
+    /// Every free-text string the schema types (`string` or `[string, null]`,
+    /// no `const` / `enum`) below `node`, through `$ref`s into `root`'s
+    /// `$defs` and alternatives
+    fn string_paths(
+        root: &serde_json::Value,
+        node: &serde_json::Value,
+        steps: &mut Vec<Step>,
+        out: &mut Vec<StringPath>,
+    ) {
+        if let Some(name) = node["$ref"].as_str() {
+            let name = name.trim_start_matches("#/$defs/");
+            string_paths(root, &root["$defs"][name], steps, out);
+        }
+        for alternatives in ["anyOf", "oneOf", "allOf"] {
+            for alt in node[alternatives].as_array().into_iter().flatten() {
+                string_paths(root, alt, steps, out);
+            }
+        }
+        let children = node["properties"].as_object().into_iter().flatten();
+        let children = children
+            .map(|(key, sub)| (Step::Key(key.clone()), sub))
+            .chain([(Step::AnyValue, &node["additionalProperties"])])
+            .chain([(Step::AnyItem, &node["items"])])
+            .filter(|(_, sub)| sub.is_object());
+        for (step, sub) in children {
+            steps.push(step);
+            string_paths(root, sub, steps, out);
+            steps.pop();
+        }
+        let types = match &node["type"] {
+            serde_json::Value::Array(types) => types.iter().collect(),
+            single => vec![single],
+        };
+        let free_text = node.get("const").is_none() && node.get("enum").is_none();
+        if types.iter().any(|t| *t == "string") && free_text {
+            out.push(StringPath {
+                steps: steps.clone(),
+                patterned: node.get("pattern").is_some(),
+            });
+        }
+    }
+
+    /// Values at `steps` below `value` (existing keys only)
+    fn locations<'a>(
+        value: &'a mut serde_yaml::Value,
+        steps: &[Step],
+    ) -> Vec<&'a mut serde_yaml::Value> {
+        let Some((step, rest)) = steps.split_first() else {
+            return vec![value];
+        };
+        let children: Vec<&mut serde_yaml::Value> = match (step, value) {
+            (Step::Key(key), serde_yaml::Value::Mapping(map)) => {
+                map.get_mut(key.as_str()).into_iter().collect()
+            }
+            (Step::AnyValue, serde_yaml::Value::Mapping(map)) => map.values_mut().collect(),
+            (Step::AnyItem, serde_yaml::Value::Sequence(items)) => items.iter_mut().collect(),
+            _ => Vec::new(),
+        };
+        children
+            .into_iter()
+            .flat_map(|child| locations(child, rest))
+            .collect()
+    }
+
+    /// Valid configs that together set every string field of the schema:
+    /// compose mode (all but the plain-image keys), then plain-image mode
+    const FULL_CONFIGS: [&str; 2] = [
+        r#"version: 2
+docker: {project_dir: ., service: app, shell: sh, env: {A: a}}
+local: {shell: bash, env: {A: a}}
+git: {base_branch: main, fallback_branch: HEAD~1}
+timeout: 30s
+file_patterns: {src: {pattern: '\.rs$', color: blue}}
+ignore_patterns: ['\.lock$']
+checks:
+  g:
+    name: G
+    pre_commands:
+      - {name: Init, command: init, service: app, env: {A: a}, timeout: 30s}
+    checks:
+      c:
+        name: C
+        command: check
+        service: app
+        fix_command: fix
+        env: {A: a}
+        timeout: 30s
+        error_pattern: 'error:'
+        triggers:
+          file_pattern: src
+          files_filter: '\.rs$'
+          test_discovery:
+            source_pattern: src
+            strategies:
+              - {type: path_mapping, rules: [{source: 'src/{path}.rs', tests: ['tests/{path}.rs']}]}
+              - {type: grep_search, search_dirs: [tests], pattern: '{basename}'}
+"#,
+        "version: 2\n\
+         docker: {image: img, shell: sh, volume_mount: '.:/app', work_dir: /app, user: host}\n\
+         git: {base_branch: main, fallback_branch: HEAD~1}\nfile_patterns: {}\nchecks: {}\n",
+    ];
+
+    /// `path` set to an integer in the first of [`FULL_CONFIGS`] that has it
+    fn with_integer_at(path: &StringPath) -> Option<String> {
+        FULL_CONFIGS.iter().find_map(|yaml| {
+            let mut config: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+            let mut found = locations(&mut config, &path.steps);
+            found.iter_mut().for_each(|value| **value = 42.into());
+            (!found.is_empty()).then(|| serde_yaml::to_string(&config).unwrap())
+        })
+    }
+
+    /// #338: every string the schema types rejects a non-string scalar at
+    /// load too, naming the field (a new `String` field without the strict
+    /// deserializer fails)
+    #[test]
+    fn test_non_string_scalar_fails_load_and_schema_at_every_string_path() {
+        for yaml in FULL_CONFIGS {
+            load_config_accepts(yaml).expect("full config must load");
+            assert!(schema_errors(yaml).is_empty(), "{:#?}", schema_errors(yaml));
+        }
+        let root = schema();
+        let mut paths = Vec::new();
+        string_paths(
+            root.as_value(),
+            root.as_value(),
+            &mut Vec::new(),
+            &mut paths,
+        );
+        let names: Vec<String> = paths.iter().map(ToString::to_string).collect();
+        for expected in [
+            "local.env.*",
+            "checks.*.pre_commands[*].name",
+            "ignore_patterns[*]",
+        ] {
+            assert!(
+                names.iter().any(|n| n == expected),
+                "{expected} not in {names:#?}"
+            );
+        }
+        let mut accepted = Vec::new();
+        for path in &paths {
+            let Some(yaml) = with_integer_at(path) else {
+                accepted.push(format!("{path}: in no FULL_CONFIGS entry, add it"));
+                continue;
+            };
+            assert!(
+                !schema_errors(&yaml).is_empty(),
+                "schema accepted {path}:\n{yaml}"
+            );
+            if let Some(problem) = path.problem(load_config_accepts(&yaml)) {
+                accepted.push(format!("{path}: {problem}"));
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "integer not rejected as non-string:\n{accepted:#?}"
+        );
+    }
+
     #[rstest::rstest]
     #[case::docker_missing("docker: {project_dir: ., shell: bash}\n", "")]
     #[case::docker_null("docker: {project_dir: ., shell: bash}\n", "docker: ~\n")]

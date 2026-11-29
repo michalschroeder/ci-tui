@@ -105,7 +105,7 @@ pub(crate) struct RawCiConfig {
     git: GitConfig,
     file_patterns: HashMap<String, FilePattern>,
     checks: IndexMap<String, GroupConfig>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict::vec")]
     ignore_patterns: Vec<String>,
     /// Default timeout for checks and pre-commands that set none
     #[serde(default, deserialize_with = "deserialize_timeout")]
@@ -180,18 +180,156 @@ fn apply_default_timeout(checks: &mut IndexMap<String, GroupConfig>, default: Du
     }
 }
 
-/// Deserialize a key that may be left out (`None`); a value, `~` included
-/// (a string to serde_yaml), is `Some`
-fn deserialize_some<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    String::deserialize(deserializer).map(Some)
+/// String config values (#338): only a YAML string is accepted (quoted, or a
+/// plain scalar serde_yaml reads as text, like `yes` or `010`, which other
+/// YAML tools may read as bool / int: docs say to quote), not the text of a number,
+/// bool or null, so loading agrees with the schema (`type: string`) and the
+/// value never depends on how a scalar re-serializes (`1.10` → `1.1`, #311).
+/// Every string field and map value goes through here (`deserialize_with`
+/// helpers, `Str` in `LocalOverrides`); a schema test checks each one.
+/// Map keys are left as they are (#311, #318).
+//
+// Alternative: a lenient exception for env values (`CI: 1`); rejected, the
+// schema says string and the text would differ after a local-file merge.
+mod strict {
+    use indexmap::IndexMap;
+    use serde::de::{self, Deserialize, Deserializer, Visitor};
+    use std::fmt;
+
+    /// A string-only config value
+    #[derive(PartialEq, serde::Serialize)]
+    #[serde(transparent)]
+    pub(super) struct Str(pub(super) String);
+
+    impl<'de> Deserialize<'de> for Str {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_any(StrVisitor).map(Str)
+        }
+    }
+
+    /// Accepts strings; a number / bool / null fails with a hint to quote
+    /// (not the value to write: YAML already rewrote `0o17` to `15`)
+    struct StrVisitor;
+
+    /// Error for a non-string scalar, `found` describing it
+    fn not_text<E: de::Error>(found: fmt::Arguments) -> E {
+        E::custom(format_args!(
+            "expected a string, found {found}: quote the value as written"
+        ))
+    }
+
+    impl Visitor<'_> for StrVisitor {
+        type Value = String;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a string")
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<String, E> {
+            Ok(v.to_owned())
+        }
+
+        fn visit_bool<E: de::Error>(self, v: bool) -> Result<String, E> {
+            Err(not_text(format_args!("boolean `{v}`")))
+        }
+
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<String, E> {
+            Err(not_text(format_args!("integer `{v}`")))
+        }
+
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<String, E> {
+            Err(not_text(format_args!("integer `{v}`")))
+        }
+
+        // serde_yaml: integers past the 64-bit range
+        fn visit_i128<E: de::Error>(self, v: i128) -> Result<String, E> {
+            Err(not_text(format_args!("integer `{v}`")))
+        }
+
+        fn visit_u128<E: de::Error>(self, v: u128) -> Result<String, E> {
+            Err(not_text(format_args!("integer `{v}`")))
+        }
+
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<String, E> {
+            Err(not_text(format_args!("number `{v}`")))
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<String, E> {
+            Err(E::custom(
+                "expected a string, found null: quote the value (\"\" for an empty one)",
+            ))
+        }
+    }
+
+    /// A string field
+    pub(super) fn string<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+        Str::deserialize(d).map(|s| s.0)
+    }
+
+    /// An optional string field: `~` / empty is `None`
+    pub(super) fn option<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+        Ok(Option::<Str>::deserialize(d)?.map(|s| s.0))
+    }
+
+    /// A key that may be left out (`None`, with `#[serde(default)]`); a
+    /// value is `Some`, `~` rejected like any non-string
+    pub(super) fn some<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+        string(d).map(Some)
+    }
+
+    /// A list of strings
+    pub(super) fn vec<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+        Ok(Vec::<Str>::deserialize(d)?
+            .into_iter()
+            .map(|s| s.0)
+            .collect())
+    }
+
+    /// A map of strings (env); keys as written
+    pub(super) fn map<'de, D, M>(d: D) -> Result<M, D::Error>
+    where
+        D: Deserializer<'de>,
+        M: FromIterator<(String, String)>,
+    {
+        let map = IndexMap::<String, Str>::deserialize(d)?;
+        Ok(map.into_iter().map(|(k, v)| (k, v.0)).collect())
+    }
+
+    // Fields of the tagged `TestDiscoveryStrategy`: serde buffers the enum,
+    // so serde_yaml's error path stops at `strategies`; these errors name
+    // the field (`` `pattern`: expected a string ... ``), as `timeout` does.
+
+    /// `result` with its error prefixed by `` `field`: ``
+    fn named<T, E: de::Error>(field: &str, result: Result<T, E>) -> Result<T, E> {
+        result.map_err(|e| E::custom(format_args!("`{field}`: {e}")))
+    }
+
+    /// `grep_search.pattern`
+    pub(super) fn pattern<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+        named("pattern", string(d))
+    }
+
+    /// `grep_search.search_dirs`
+    pub(super) fn search_dirs<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+        named("search_dirs", vec(d))
+    }
+
+    /// `path_mapping.rules[].source`
+    pub(super) fn source<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+        named("source", string(d))
+    }
+
+    /// `path_mapping.rules[].tests`
+    pub(super) fn tests<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+        named("tests", vec(d))
+    }
 }
 
 /// Deserialize an optional `timeout:` duration string (`30s`, `10m`, `1h`).
 /// serde_yaml prefixes the error with the parent path (e.g. `checks.g.checks.c`), so the
 /// message names the field itself: `checks.g.checks.c: `timeout`: invalid duration ...`.
+/// Not [`strict`]: any scalar's text is parsed, so `timeout: 30` says the
+/// unit is missing instead of asking to quote it.
 fn deserialize_timeout<'de, D>(deserializer: D) -> std::result::Result<Option<Duration>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -213,7 +351,7 @@ fn deserialize_regex<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
-    Option::<String>::deserialize(deserializer)?
+    strict::option(deserializer)?
         .map(|raw| {
             Regex::new(&raw).map_err(|e| {
                 serde::de::Error::custom(format!("`{field}`: invalid regex '{raw}': {e}"))
@@ -289,9 +427,10 @@ pub enum ExecTarget {
 #[serde(deny_unknown_fields)]
 pub struct FilePattern {
     /// Regex pattern for matching files
+    #[serde(deserialize_with = "strict::string")]
     pub pattern: String,
     /// Optional color for files matching this pattern (e.g., "blue", "green")
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict::option")]
     pub color: Option<String>,
 }
 
@@ -329,10 +468,10 @@ enum RunnerMode {
 #[serde(deny_unknown_fields)]
 pub struct LocalConfig {
     /// Shell used to run check commands (default: "bash")
-    #[serde(default = "default_local_shell")]
+    #[serde(default = "default_local_shell", deserialize_with = "strict::string")]
     pub shell: String,
     /// Environment variables for all local check commands
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict::map")]
     pub env: HashMap<String, String>,
 }
 
@@ -382,32 +521,33 @@ fn default_local_shell() -> String {
 pub(crate) struct RawDockerConfig {
     /// Compose mode (required without `image`): directory for `docker compose
     /// --project-directory`
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict::option")]
     project_dir: Option<String>,
     /// Compose mode: default service commands run in (default "app")
-    #[serde(default, deserialize_with = "deserialize_some")]
+    #[serde(default, deserialize_with = "strict::some")]
     #[schemars(with = "String", extend("default" = DEFAULT_SERVICE))]
     service: Option<String>,
     /// Plain-image mode: every command runs in `docker run` of this image
     /// (e.g. "rust:latest"); no compose
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict::option")]
     image: Option<String>,
     /// Plain-image mode: repo mount for `docker run -v` (e.g. ".:/build";
     /// `${VAR}` expanded)
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict::option")]
     volume_mount: Option<String>,
     /// Plain-image mode: working directory inside the container (default "/app")
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict::option")]
     work_dir: Option<String>,
     /// Plain-image mode: `docker run --user` (e.g. "1000:1000"); "host" = uid:gid
     /// of the ci-tui process, so files checks write are owned like its own.
     /// Default: the image's user
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict::option")]
     user: Option<String>,
     /// Shell to use inside container (e.g., "bash" or "/bin/sh" for Alpine)
+    #[serde(deserialize_with = "strict::string")]
     shell: String,
     /// Environment variables passed to every docker command
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict::map")]
     env: HashMap<String, String>,
 }
 
@@ -685,7 +825,9 @@ fn expand_env_vars(input: &str) -> String {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GitConfig {
+    #[serde(deserialize_with = "strict::string")]
     pub base_branch: String,
+    #[serde(deserialize_with = "strict::string")]
     pub fallback_branch: String,
 }
 
@@ -694,7 +836,7 @@ pub struct GitConfig {
 #[serde(deny_unknown_fields)]
 pub struct GroupConfig {
     /// Optional display name for the group (uses key name if not set)
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict::option")]
     pub name: Option<String>,
     /// Run checks in this group in parallel
     #[serde(default)]
@@ -722,13 +864,15 @@ pub struct GroupConfig {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CheckDefinition {
+    #[serde(deserialize_with = "strict::string")]
     pub name: String,
+    #[serde(deserialize_with = "strict::string")]
     pub command: String,
     /// Compose service to run this check in (default `docker.service`; not
     /// allowed with `docker.image` or `runner: local`)
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict::option")]
     pub service: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict::option")]
     pub fix_command: Option<String>,
     #[serde(default)]
     pub triggers: Option<CheckTriggers>,
@@ -742,7 +886,7 @@ pub struct CheckDefinition {
     #[serde(default)]
     pub allow_failure: bool,
     /// Additional environment variables for this check (merged with global env)
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict::map")]
     pub env: std::collections::HashMap<String, String>,
     /// Max runtime (`30s`, `10m`, `1h`); on expiry the process is killed and the
     /// check reports `TimedOut`. `None` = unbounded. Top-level `timeout:` fills it.
@@ -762,7 +906,7 @@ pub struct CheckDefinition {
 #[derive(Debug, Clone, Deserialize, Default, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CheckTriggers {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict::option")]
     pub file_pattern: Option<String>,
     #[serde(default)]
     pub test_discovery: Option<TestDiscoveryConfig>,
@@ -788,6 +932,7 @@ impl CheckTriggers {
 #[serde(deny_unknown_fields)]
 pub struct TestDiscoveryConfig {
     /// Source file pattern key that triggers discovery (references file_patterns)
+    #[serde(deserialize_with = "strict::string")]
     pub source_pattern: String,
     /// Strategies to find related tests
     pub strategies: Vec<TestDiscoveryStrategy>,
@@ -804,10 +949,12 @@ pub enum TestDiscoveryStrategy {
     #[serde(rename = "grep_search")]
     GrepSearch {
         /// Directories to search in
+        #[serde(deserialize_with = "strict::search_dirs")]
         search_dirs: Vec<String>,
         /// Rust regex matched per line (`^` / `$` per line), with placeholders
         /// {basename}, {filename}, {extension}, {dirname}, {path}; each value is
         /// inserted as an escaped literal group `(?-x:...)`. Validated at load.
+        #[serde(deserialize_with = "strict::pattern")]
         pattern: String,
     },
 }
@@ -817,8 +964,10 @@ pub enum TestDiscoveryStrategy {
 #[serde(deny_unknown_fields)]
 pub struct PathMappingRule {
     /// Source file pattern with {path} placeholder (e.g., "src/{path}.php")
+    #[serde(deserialize_with = "strict::source")]
     pub source: String,
     /// Test file patterns with {path} placeholder (e.g., "tests/{path}Test.php")
+    #[serde(deserialize_with = "strict::tests")]
     pub tests: Vec<String>,
 }
 
@@ -827,18 +976,20 @@ pub struct PathMappingRule {
 #[serde(deny_unknown_fields)]
 pub struct PreCommand {
     /// Display name for the command
+    #[serde(deserialize_with = "strict::string")]
     pub name: String,
     /// The command to execute
+    #[serde(deserialize_with = "strict::string")]
     pub command: String,
     /// Compose service to run in (default `docker.service`; not allowed with
     /// `docker.image` or `runner: local`)
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict::option")]
     pub service: Option<String>,
     /// If true, run command directly on host instead of inside Docker
     #[serde(default)]
     pub host: bool,
     /// Additional environment variables for this command (merged with global env)
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict::map")]
     pub env: std::collections::HashMap<String, String>,
     /// Max runtime; expiry fails the pre-command (handled per `on_failure`).
     /// `None` = unbounded.
@@ -971,6 +1122,10 @@ pub const LOCAL_CONFIG_FILE: &str = "ci-tui.local.yaml";
 /// paths as in the config. The [`applicable_overrides`] are serialized back
 /// to YAML and merged into the config's by [`merge_yaml`] before parsing,
 /// so mode rules still apply; `notify` is set on the parsed config.
+/// String fields and env values here (and in [`DockerOverrides`] /
+/// [`EnvOverrides`]) must be `strict::Str`: these types are outside the
+/// schema, so the schema-walk test does not see them;
+/// `non_string_values_rejected_naming_local_file` covers each one.
 //
 // Alternative: apply the fields onto the parsed config; rejected, it would
 // repeat the docker mode rules of `RawDockerConfig`.
@@ -987,22 +1142,22 @@ struct LocalOverrides {
     notify: Option<bool>,
 }
 
-/// `docker:` keys of [`LocalOverrides`]
+/// `docker:` keys of [`LocalOverrides`] (string values: `strict::Str`)
 #[derive(PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct DockerOverrides {
     #[serde(skip_serializing_if = "Option::is_none")]
-    service: Option<String>,
+    service: Option<strict::Str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    env: Option<IndexMap<String, String>>,
+    env: Option<IndexMap<String, strict::Str>>,
 }
 
-/// `local:` keys of [`LocalOverrides`]
+/// `local:` keys of [`LocalOverrides`] (string values: `strict::Str`)
 #[derive(PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct EnvOverrides {
     #[serde(skip_serializing_if = "Option::is_none")]
-    env: Option<IndexMap<String, String>>,
+    env: Option<IndexMap<String, strict::Str>>,
 }
 
 /// [`LocalOverrides`] at `path`; `None` if the file is missing or empty
@@ -1029,9 +1184,12 @@ fn read_overrides(path: &Path) -> Result<Option<LocalOverrides>> {
 /// then dropped, so `T` still comes from the text as written.
 //
 // Alternative: build `T` from that value; rejected, the round trip rewrites
-// plain scalars (`1.10` → `1.1`, #311). A `deserialize_with` per map field
-// was rejected too: every map (`checks`, `file_patterns`, each `env`) would
-// need it, and new ones would silently miss it.
+// plain-scalar map keys (`1.10:` → `1.1`, #311; values are strings, see
+// [`strict`], so they keep their text). Duplicate keys stay one whole-document
+// check here rather than a `deserialize_with` per map (`checks`,
+// `file_patterns`, each `env`): nothing would flag a new map missing it.
+// String values do use per-field `strict` helpers; the schema-walk test
+// guards those.
 fn parse_unique<T: serde::de::DeserializeOwned>(content: &str) -> Result<T> {
     let parsed = serde_yaml::from_str(content)?;
     serde_yaml::from_str::<serde_yaml::Value>(content)?;
@@ -1066,7 +1224,9 @@ fn applicable_overrides(content: &str, local: LocalOverrides) -> Result<LocalOve
 }
 
 /// `content` merged with `overrides`, parsed. Parsed from the text, not the
-/// value: `from_value` rejects plain scalars like `1` for string fields.
+/// value: `from_value` rejects plain-scalar map keys like a check id `1:`
+/// (string values are fine: [`strict`] took only strings, which serialize
+/// quoted where needed: `'1.10'`, `''`).
 fn parse_merged(content: &str, overrides: &LocalOverrides) -> Result<CiConfig> {
     let mut merged: serde_yaml::Value = serde_yaml::from_str(content)?;
     merge_yaml(&mut merged, serde_yaml::to_value(overrides)?);
@@ -2008,12 +2168,14 @@ checks: {}
             );
         }
 
-        // `service: ~` counts as set, like the schema's `required` (no
-        // `null` → unset shortcut)
-        #[test]
-        fn test_image_mode_rejects_null_service() {
-            let err = validated(&format!("{IMAGE}  service: ~\n"), NO_CHECKS).unwrap_err();
-            assert!(err.contains("`docker.service` is not allowed"), "{err}");
+        // `service: ~` is not unset: the schema has no null there (string only)
+        #[rstest]
+        fn test_null_service_rejected(#[values(IMAGE, COMPOSE)] docker: &str) {
+            let err = validated(&format!("{docker}  service: ~\n"), NO_CHECKS).unwrap_err();
+            assert!(
+                err.contains("docker.service: expected a string, found null"),
+                "{err}"
+            );
         }
 
         #[rstest]
@@ -3073,6 +3235,8 @@ checks:
         #[case::unit(None, Some("10x"), None, "checks.g.checks.c: `timeout`")]
         #[case::zero(None, Some("0s"), None, "checks.g.checks.c: `timeout`")]
         #[case::empty(None, Some("''"), None, "checks.g.checks.c: `timeout`")]
+        // Guard: a number is a duration without unit, not a "quote it" error
+        #[case::no_unit(None, Some("30"), None, "checks.g.checks.c: `timeout`")]
         #[case::pre(None, None, Some("abc"), "checks.g.pre_commands[0]: `timeout`")]
         #[case::global(Some("-1s"), None, None, "`timeout`: invalid duration")]
         fn test_load_config_rejects_bad_timeout(
@@ -3430,6 +3594,7 @@ checks:
     }
 
     mod test_local_overrides {
+        use super::test_strict_strings::assert_rejected;
         use super::*;
 
         const HEAD: &str = "version: 2\ngit:\n  base_branch: main\n  fallback_branch: HEAD~1\nfile_patterns: {}\nchecks: {}\n";
@@ -3454,11 +3619,11 @@ checks:
             dir
         }
 
-        fn load(base: &str, local: Option<&str>) -> Result<CiConfig> {
+        pub(super) fn load(base: &str, local: Option<&str>) -> Result<CiConfig> {
             load_config(&project(base, local).path().join("ci-tui.yaml"))
         }
 
-        fn env(map: &HashMap<String, String>) -> Vec<(&str, &str)> {
+        pub(super) fn env(map: &HashMap<String, String>) -> Vec<(&str, &str)> {
             let mut env: Vec<_> = map.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
             env.sort();
             env
@@ -3499,16 +3664,51 @@ checks:
             assert_eq!(config.max_parallel, NonZeroUsize::new(2));
         }
 
-        #[test]
-        fn plain_scalars_still_parse_as_strings() {
-            // Edge case: unquoted int / bool where the config wants strings
-            let base = format!(
-                "{HEAD}docker:\n  project_dir: .\n  shell: sh\n  env: {{CI: 1, V: true}}\n"
+        /// Every string field / env value of [`LocalOverrides`]: `local.env`,
+        /// `docker.env`, `docker.service`
+        #[rstest]
+        #[case::local_env(
+            local_runner(),
+            "local:\n  env: {PORT: 8080}\n",
+            "local.env.PORT",
+            "integer `8080`",
+            2
+        )]
+        #[case::docker_env(
+            compose(),
+            "docker:\n  env:\n    V: 1.10\n",
+            "docker.env.V",
+            "number `1.1`",
+            3
+        )]
+        #[case::docker_env_null(compose(), "docker:\n  env:\n    N:\n", "docker.env.N", "null", 3)]
+        #[case::docker_service(
+            compose(),
+            "docker:\n  service: true\n",
+            "docker.service",
+            "boolean `true`",
+            2
+        )]
+        fn non_string_values_rejected_naming_local_file(
+            #[case] base: String,
+            #[case] local: &str,
+            #[case] path: &str,
+            #[case] found: &str,
+            #[case] line: usize,
+        ) {
+            let msg = assert_rejected(&base, Some(local), path, found);
+            assert!(
+                msg.contains(&format!(" at line {line} ")),
+                "has the line: {msg}"
             );
-            let config = load(&base, Some("notify: true\n")).unwrap();
-            let env = &config.docker().unwrap().env;
-            assert_eq!(env["CI"], "1");
-            assert_eq!(env["V"], "true");
+        }
+
+        #[test]
+        fn quoted_values_in_local_file_keep_their_text() {
+            let local = "docker:\n  service: '1.10'\n  env: {B: '0o17'}\n";
+            let config = load(&compose(), Some(local)).unwrap();
+            assert_eq!(super::compose(&config).service, "1.10");
+            assert_eq!(config.docker().unwrap().env["B"], "0o17");
         }
 
         #[rstest]
@@ -3634,15 +3834,16 @@ checks:
         }
 
         #[test]
-        fn plain_scalars_kept_verbatim_without_overrides() {
+        fn plain_text_scalars_kept_verbatim_without_overrides() {
             // Guard: the duplicate check must not round-trip the config
-            // through a `Value` (would turn `1.10` into `1.1`, #311)
+            // through a `Value`; `010` is a string to serde_yaml, kept as
+            // written (loader behaviour; docs still say to quote it)
             let base = format!(
-                "{HEAD}docker:\n  project_dir: .\n  shell: sh\n  env: {{V: 1.10, W: 010}}\n"
+                "{HEAD}docker:\n  project_dir: .\n  shell: sh\n  env: {{W: 010, Y: yes}}\n"
             );
             let env = load(&base, None).unwrap().docker().unwrap().env.clone();
-            assert_eq!(env["V"], "1.10");
             assert_eq!(env["W"], "010");
+            assert_eq!(env["Y"], "yes");
         }
 
         #[rstest]
@@ -3657,9 +3858,10 @@ checks:
             assert_eq!(merged == base, same, "{local}");
         }
 
-        /// Compose-mode base config with `docker.env` `{V: <value>}`
-        fn docker_env(value: &str) -> String {
-            format!("{HEAD}docker:\n  project_dir: .\n  shell: sh\n  env: {{V: {value}}}\n")
+        /// Compose-mode base config with `docker.env` `{<key>: v}`: a plain
+        /// scalar key (values must be strings since #338; keys are not)
+        fn docker_env(key: &str) -> String {
+            format!("{HEAD}docker:\n  project_dir: .\n  shell: sh\n  env: {{{key}: v}}\n")
         }
 
         /// `compose()` plus top-level `line`
@@ -3684,9 +3886,9 @@ checks:
 
         #[test]
         fn local_env_text_changes_hash() {
-            // Guard: the typed overrides keep `1.10` as a string
+            // Guard: the typed overrides keep `'1.10'` as written
             let hash = |v: &str| {
-                let local = format!("local:\n  env: {{A: {v}}}\n");
+                let local = format!("local:\n  env: {{A: '{v}'}}\n");
                 load(&local_runner(), Some(&local)).unwrap().source_hash
             };
             assert_ne!(hash("1.10"), hash("1.1"));
@@ -3740,12 +3942,13 @@ checks:
         #[case::ignored_docker("docker:\n  env: {X: y}\n", false)]
         fn nothing_to_merge_keeps_text_parse(#[case] local: &str, #[case] notify: bool) {
             // #311 kept out: no merge, so no `Value` round trip of the config
-            let base = format!("{HEAD}runner: local\nlocal:\n  env: {{A: 1.10}}\n");
+            // (values are strings since #338; a plain-scalar key still is not)
+            let base = format!("{HEAD}runner: local\nlocal:\n  env: {{1.10: x}}\n");
             let config = load(&base, Some(local)).unwrap();
             let ExecTarget::Local(runner) = &config.runner else {
                 panic!("local runner expected");
             };
-            assert_eq!(runner.env["A"], "1.10");
+            assert_eq!(runner.env["1.10"], "x");
             assert_eq!(config.notify, notify);
             assert_eq!(config.source_hash, load(&base, None).unwrap().source_hash);
         }
@@ -3791,6 +3994,231 @@ checks:
             assert!(on.notify);
             let off = load(&flow(false), None).unwrap();
             assert_ne!(on.source_hash, off.source_hash, "full text hashed");
+        }
+    }
+
+    /// #338: string fields and env values take only YAML strings
+    mod test_strict_strings {
+        use super::test_local_overrides::{env, load};
+        use super::*;
+
+        /// Edge case: compose config with every env map (`docker`, `local`,
+        /// check, pre-command); the cases replace an entry or a field
+        const BASE: &str = "version: 2
+docker: {project_dir: ., shell: sh, env: {D: d}}
+local: {env: {L: l}}
+git: {base_branch: main, fallback_branch: HEAD~1}
+file_patterns: {src: {pattern: x}}
+checks:
+  g:
+    pre_commands:
+      - name: Init
+        command: init
+        env: {P: p}
+    checks:
+      c:
+        name: Check
+        command: check
+        env: {C: c}
+";
+
+        /// `load(yaml, local)` fails with exit 2 naming `path`, what it
+        /// `found`, the line, the quote hint and the local file if given;
+        /// the error text
+        pub(super) fn assert_rejected(
+            yaml: &str,
+            local: Option<&str>,
+            path: &str,
+            found: &str,
+        ) -> String {
+            let err = load(yaml, local).unwrap_err();
+            assert_eq!(crate::exit::code_for(&err), crate::exit::CONFIG_ERROR);
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(&format!("{path}: expected a string, found {found}")),
+                "names `{path}` and `{found}`: {msg}"
+            );
+            assert!(msg.contains(" at line "), "has the line: {msg}");
+            assert!(msg.contains("quote the value"), "says to quote: {msg}");
+            if local.is_some() {
+                assert!(
+                    msg.contains(LOCAL_CONFIG_FILE),
+                    "names the local file: {msg}"
+                );
+            }
+            msg
+        }
+
+        #[rstest]
+        fn non_string_env_value_rejected(
+            #[values(
+                ("D: d", "docker.env"),
+                ("L: l", "local.env"),
+                ("C: c", "checks.g.checks.c.env"),
+                ("P: p", "checks.g.pre_commands[0].env")
+            )]
+            at: (&str, &str),
+            #[values(
+                ("8080", "integer `8080`"),
+                ("true", "boolean `true`"),
+                ("1.10", "number `1.1`"),
+                ("~", "null"),
+                ("", "null"),
+                // Past u64: serde_yaml reports it as u128
+                ("123456789012345678901", "integer `123456789012345678901`")
+            )]
+            value: (&str, &str),
+        ) {
+            let yaml = BASE.replace(at.0, &format!("PORT: {}", value.0));
+            assert_rejected(&yaml, None, &format!("{}.PORT", at.1), value.1);
+        }
+
+        #[rstest]
+        #[case::check_name("name: Check", "name: 1.50", "checks.g.checks.c.name", "number `1.5`")]
+        #[case::check_command(
+            "command: check",
+            "command: 123",
+            "checks.g.checks.c.command",
+            "integer `123`"
+        )]
+        #[case::pre_command_name(
+            "name: Init",
+            "name: 1.50",
+            "checks.g.pre_commands[0].name",
+            "number `1.5`"
+        )]
+        #[case::pre_command_command(
+            "command: init",
+            "command: 123",
+            "checks.g.pre_commands[0].command",
+            "integer `123`"
+        )]
+        fn non_string_name_or_command_rejected(
+            #[case] from: &str,
+            #[case] to: &str,
+            #[case] path: &str,
+            #[case] found: &str,
+        ) {
+            assert_rejected(&BASE.replace(from, to), None, path, found);
+        }
+
+        /// Check `c` discovering tests from `src` with `strategy` (flow YAML)
+        fn with_strategy(strategy: &str) -> String {
+            let triggers = format!(
+                "        triggers:\n          test_discovery:\n            source_pattern: src\n            strategies:\n              - {strategy}\n"
+            );
+            BASE.replace("        env: {C: c}\n", &triggers)
+        }
+
+        /// Strategies are a tagged enum serde buffers: serde_yaml's path ends
+        /// at `strategies`, so the error names the field itself
+        #[rstest]
+        #[case::grep_pattern(
+            "{type: grep_search, search_dirs: [t], pattern: 123}",
+            "`pattern`",
+            "integer `123`"
+        )]
+        #[case::grep_search_dirs(
+            "{type: grep_search, search_dirs: [1], pattern: x}",
+            "`search_dirs`",
+            "integer `1`"
+        )]
+        #[case::mapping_source(
+            "{type: path_mapping, rules: [{source: 1.5, tests: [t]}]}",
+            "`source`",
+            "number `1.5`"
+        )]
+        #[case::mapping_tests(
+            "{type: path_mapping, rules: [{source: s, tests: [true]}]}",
+            "`tests`",
+            "boolean `true`"
+        )]
+        fn non_string_in_strategy_rejected_naming_field(
+            #[case] strategy: &str,
+            #[case] field: &str,
+            #[case] found: &str,
+        ) {
+            let path = format!("checks.g.checks.c.triggers.test_discovery.strategies: {field}");
+            assert_rejected(&with_strategy(strategy), None, &path, found);
+        }
+
+        #[test]
+        fn null_message_names_the_empty_string() {
+            let msg = format!(
+                "{:#}",
+                load(&BASE.replace("D: d", "N: ~"), None).unwrap_err()
+            );
+            assert!(msg.contains(r#"("" for an empty one)"#), "{msg}");
+        }
+
+        /// Guard: quoted forms keep their exact text in every env map, with
+        /// and without a local file (whose merge re-serializes the config)
+        #[rstest]
+        fn quoted_env_values_keep_their_text(
+            #[values(None, Some("notify: true\n"))] local: Option<&str>,
+        ) {
+            let quoted = r#"A: "8080", B: "true", F: '1.10', O: '0o17', Z: '010', E: """#;
+            let expected = [
+                ("A", "8080"),
+                ("B", "true"),
+                ("E", ""),
+                ("F", "1.10"),
+                ("O", "0o17"),
+                ("Z", "010"),
+            ];
+            let yaml = ["D: d", "L: l", "C: c", "P: p"]
+                .iter()
+                .fold(BASE.to_string(), |yaml, at| yaml.replace(at, quoted));
+            let config = load(&yaml, local).unwrap();
+            let group = config.get_group("g").unwrap();
+            assert_eq!(env(&config.docker().unwrap().env), expected);
+            assert_eq!(env(&group.checks["c"].env), expected);
+            assert_eq!(env(&group.pre_commands[0].env), expected);
+            let config = load(&format!("runner: local\n{yaml}"), local).unwrap();
+            let ExecTarget::Local(local) = &config.runner else {
+                panic!("local runner expected");
+            };
+            assert_eq!(env(&local.env), expected);
+        }
+
+        /// Guard: `~` still unsets optional fields; plain scalars serde_yaml
+        /// reads as strings still load as written (loader behaviour, not a
+        /// recommendation: other YAML tools read `010` / `yes` / `on` as
+        /// int / bool, so the docs say to quote them)
+        #[test]
+        fn optional_null_unset_and_plain_text_scalars_load() {
+            let yaml = BASE
+                .replace("{pattern: x}", "{pattern: x, color: ~}")
+                .replace("C: c", "A: yes, B: on, Z: 010, H: hello world")
+                .replace(
+                    "        command: check\n",
+                    "        command: check\n        fix_command: ~\n        service: ~\n",
+                );
+            let config = load(&yaml, None).unwrap();
+            let check = &config.get_group("g").unwrap().checks["c"];
+            assert_eq!(check.fix_command, None);
+            assert_eq!(check.service, None);
+            assert_eq!(config.file_patterns["src"].color, None);
+            assert_eq!(
+                env(&check.env),
+                [
+                    ("A", "yes"),
+                    ("B", "on"),
+                    ("H", "hello world"),
+                    ("Z", "010")
+                ]
+            );
+        }
+
+        /// Guard (keys are #311 / #318's): plain-scalar map keys load as text
+        #[test]
+        fn plain_scalar_map_keys_unchanged() {
+            let yaml = BASE
+                .replace("C: c", "1: c")
+                .replace("      c:\n", "      1:\n");
+            let config = load(&yaml, None).unwrap();
+            let check = &config.get_group("g").unwrap().checks["1"];
+            assert_eq!(env(&check.env), [("1", "c")]);
         }
     }
 }
