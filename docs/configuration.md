@@ -537,9 +537,11 @@ Searches test files for content matching a pattern. Useful when test structure d
 
 **How it works:**
 1. Extract placeholders from changed file
-2. Expand placeholders in `pattern`
-3. Search `search_dirs` recursively for files containing pattern
+2. Expand placeholders in `pattern` (values are inserted literally, see below)
+3. Search `search_dirs` recursively for files with a line matching the pattern
 4. Return matching test files
+
+The search runs inside ci-tui (no `grep` process) and walks each search dir like `grep -r`: hidden files are included, `.gitignore` is not honoured, symlinks are not followed, and only regular files are read (binary files that match are listed too). A search dir that does not exist is skipped; one that is not a directory or cannot be opened adds a warning. Files are read in chunks, so a large file does not have to fit in memory. A single line is matched whole, up to 8 MiB: a file with a longer line (minified or binary) is not searched and adds a warning. An unreadable file or directory adds a warning. A search dir that takes longer than 30 seconds (a huge tree, a hung network mount) is abandoned with a warning. In both cases the tests found so far are kept.
 
 **Available placeholders:**
 - `{basename}` - Filename without extension (e.g., `UserService` from `UserService.php`)
@@ -551,10 +553,20 @@ Searches test files for content matching a pattern. Useful when test structure d
 **Example:**
 - Changed file: `src/Services/UserService.php`
 - Pattern: `class\s+\w*{basename}Test`
-- Expanded: `class\s+\w*UserServiceTest`
+- Expanded: `class\s+\w*(?-x:UserService)Test` (the value as a literal group, see below)
 - Finds: `tests/Feature/UserManagementTest.php` containing `class UserManagementUserServiceTest`
 
-**Pattern syntax:** Standard regex (Rust regex crate)
+**Pattern syntax:** [Rust `regex` crate](https://docs.rs/regex/latest/regex/#syntax) syntax, not grep basic regex: `+`, `?`, `|`, `( )` and `{n}` are operators, and `\(` / `\|` match a literal `(` / `|`. Matching is per line: each line is matched on its own, so `^` / `$` (also with multi-line turned off by `(?-m)`) and `\A` / `\z` match at the start and end of each line, and a match never spans a line break. The pattern matches anywhere in the line unless you anchor it.
+
+**Placeholder values are literal.** Each value is regex-escaped and inserted as a group, `(?-x:<escaped value>)`, so special characters in file names match only themselves: `pages/[id].tsx` gives `{basename}` = `(?-x:\[id\])`, not a character class. The same holds for `.`, `+` (`+page.svelte`), `$` (`$id.tsx`) and `( )` (`(group)/`). Because the value is a group, a quantifier after a placeholder applies to the whole value: `use {basename}?;` matches `use Foo;` and `use ;`, never `use Fo;`. An empty value (`{extension}` of `Makefile`) is an empty group, so the pattern still works. Spaces in a value count even in verbose mode `(?x)`. Only the five names above are placeholders; any other `{...}` is regex syntax. A placeholder must stand where a regex atom can: inside a character class (`[{basename}]`) the value would only add characters to the class, so ci-tui rejects it at load. A placeholder inside an `(?x)` comment is left as written.
+
+**Invalid patterns fail at load.** ci-tui checks the syntax of each pattern when it loads the config, with every placeholder standing for a value. Because each value is a literal group, a pattern that passes parses for every file. An invalid pattern stops the run with exit code 2 before anything runs (`ci-tui validate` reports it too), naming the check and the pattern:
+
+```
+checks.tests.checks.unit.triggers.test_discovery.strategies[1].pattern: invalid regex 'class (Foo|{basename}Test': unclosed group
+```
+
+The compiled size depends on the values, so it is checked per run: a pattern that grows past the regex size limit for one file (a long `{path}`, a large repetition of a placeholder) is dropped with a warning naming the file, and the other files and strategies still find their tests.
 
 ### Combining Strategies
 

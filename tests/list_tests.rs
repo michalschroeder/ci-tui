@@ -8,11 +8,11 @@ use std::path::Path;
 
 mod common;
 use common::configs::{
-    checks_test_config, php_files_filter_config, rust_discovery, rust_discovery_config,
-    rust_grep_discovery_config, rust_project_config, CheckBuilder, ConfigBuilder, FOO_FIXTURES,
-    FOO_TEST,
+    checks_test_config, grep_only_discovery_config, grep_only_discovery_yaml,
+    php_files_filter_config, rust_discovery, rust_discovery_config, rust_grep_discovery_config,
+    rust_project_config, CheckBuilder, ConfigBuilder, FOO_FIXTURES, FOO_TEST,
 };
-use common::{git, run_ci_tui, write};
+use common::{git, run_ci_tui, run_ci_tui_env, write, write_unreadable};
 
 fn changed(files: &[&str], base_ref: &str) -> ChangedFiles {
     ChangedFiles {
@@ -149,17 +149,87 @@ fn test_discovery_found_tests_reason() {
 #[test]
 fn test_discovery_grep_failure_reason_is_warning() {
     let tmp = tempfile::TempDir::new().unwrap();
-    std::fs::create_dir_all(tmp.path().join("tests")).unwrap();
-    let config = rust_grep_discovery_config(r"\({basename}");
+    if !write_unreadable(tmp.path(), "tests/locked.rs") {
+        return; // root reads it anyway
+    }
+    let config = rust_grep_discovery_config("{basename}");
 
     let explained = explain_checks(&config, &changed(&["src/foo.rs"], "main"), tmp.path());
     let reasons = &find(&explained, "a").reasons;
     assert!(
-        reasons
-            .iter()
-            .any(|r| r.starts_with("warning: test discovery: grep in `tests` failed:")),
+        reasons.iter().any(|r| r.starts_with(
+            "warning: test discovery: search in `tests` failed: locked.rs: Permission denied"
+        )),
         "{reasons:?}"
     );
+}
+
+/// #273 repro: `[id]` in the changed file name is literal, not a class
+#[test]
+fn test_discovery_grep_placeholder_is_literal() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    write(
+        tmp.path(),
+        "tests/a.test.ts",
+        "import P from '../pages/[id]'\n",
+    );
+    write(tmp.path(), "tests/b.test.ts", "import d from '../lib/d'\n");
+    let config = grep_only_discovery_config("^pages/", "from '.*/{basename}'");
+
+    let explained = explain_checks(&config, &changed(&["pages/[id].tsx"], "main"), tmp.path());
+    assert_eq!(
+        find(&explained, "c").reasons,
+        vec!["test_discovery `src` (pages/[id].tsx): discovered tests: tests/a.test.ts"]
+    );
+}
+
+/// `--list --files src/UserService.php` with `tests/UserServiceTest.php`
+/// declaring `class UserServiceTest`, run with `env`; stdout
+fn list_user_service(pattern: &str, env: &[(&str, &str)]) -> String {
+    let tmp = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("ci-tui.yaml"),
+        grep_only_discovery_yaml(pattern),
+    )
+    .unwrap();
+    write(
+        tmp.path(),
+        "tests/UserServiceTest.php",
+        "<?php\nclass UserServiceTest extends TestCase {}\n",
+    );
+    let out = run_ci_tui_env(
+        tmp.path(),
+        &["--list", "--files", "src/UserService.php"],
+        env,
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    stdout
+}
+
+const USER_SERVICE_FOUND: &str =
+    "test_discovery `src` (src/UserService.php): discovered tests: tests/UserServiceTest.php";
+
+/// #273: the documented example pattern (Rust regex `\s+`) discovers the test
+#[test]
+fn binary_list_docs_grep_example_discovers_test() {
+    let stdout = list_user_service(r"class\s+\w*{basename}Test", &[]);
+    assert!(stdout.contains(USER_SERVICE_FOUND), "{stdout}");
+}
+
+/// #273: discovery matches in-process; no `grep` on `PATH` is needed
+#[test]
+fn binary_list_grep_search_needs_no_grep_binary() {
+    let empty = tempfile::TempDir::new().unwrap();
+    let stdout = list_user_service(
+        "{basename}Test",
+        &[("PATH", empty.path().to_str().unwrap())],
+    );
+    assert!(stdout.contains(USER_SERVICE_FOUND), "{stdout}");
 }
 
 #[test]

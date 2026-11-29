@@ -43,6 +43,7 @@ color-eyre = "0.6"
 
 # Utilities
 regex = "1"
+regex-syntax = "0.8"          # grep_search: where a placeholder stands in the pattern
 chrono = "0.4"
 base64 = "0.23"
 tempfile = "3"                # Private temp dir for `o` / `O` viewer files
