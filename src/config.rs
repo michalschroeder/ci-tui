@@ -238,6 +238,61 @@ where
     deserialize_regex(deserializer, "files_filter")
 }
 
+/// Deserialize an `env:` map, rejecting entries that can never be in a
+/// process environment ([`env_entry_error`]); serde_yaml adds the path and
+/// line, as for `timeout`
+fn deserialize_env<'de, D>(
+    deserializer: D,
+) -> std::result::Result<HashMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let env = HashMap::<String, String>::deserialize(deserializer)?;
+    check_env(&env).map_err(serde::de::Error::custom)?;
+    Ok(env)
+}
+
+/// [`deserialize_env`] for the optional `env:` maps of [`LocalOverrides`]
+fn deserialize_env_override<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<IndexMap<String, String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let env = Option::<IndexMap<String, String>>::deserialize(deserializer)?;
+    if let Some(env) = &env {
+        check_env(env).map_err(serde::de::Error::custom)?;
+    }
+    Ok(env)
+}
+
+/// Error for the first (by key) entry of `env` that [`env_entry_error`]
+/// rejects
+fn check_env<'a>(
+    env: impl IntoIterator<Item = (&'a String, &'a String)>,
+) -> std::result::Result<(), String> {
+    match env.into_iter().filter_map(env_entry_error).min() {
+        Some((_, error)) => Err(format!("`env`: {error}")),
+        None => Ok(()),
+    }
+}
+
+/// `(key, error)` if `key: value` can never be a process env entry: a key
+/// that is empty or contains `=` (ends the name) or NUL (ends the C
+/// string), or a value containing NUL. Anything else reaches commands, the
+/// whole `'K=V'` quoted ([`crate::runner`] `env_assignments`), so keys like
+/// `A.B` or `-A` are fine.
+fn env_entry_error<'a>((key, value): (&'a String, &'a String)) -> Option<(&'a String, String)> {
+    let error = if key.is_empty() || key.contains(['=', '\0']) {
+        format!("invalid key {key:?} (keys must be non-empty, without `=` or NUL)")
+    } else if value.contains('\0') {
+        format!("value of key {key:?} contains NUL")
+    } else {
+        return None;
+    };
+    Some((key, error))
+}
+
 /// Built-in error-line regex for checks without `error_pattern`. Matches error
 /// indicators, not paths or counts: `error:` / `Error[E0308]:` (so `src/Error.php`
 /// and `0 error(s)` stay unmarked), whole-word `ERROR` / `FAIL` / `FAILED` /
@@ -330,7 +385,7 @@ pub struct LocalConfig {
     #[serde(default = "default_local_shell")]
     pub shell: String,
     /// Environment variables for all local check commands
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_env")]
     pub env: HashMap<String, String>,
 }
 
@@ -405,7 +460,7 @@ pub(crate) struct RawDockerConfig {
     /// Shell to use inside container (e.g., "bash" or "/bin/sh" for Alpine)
     shell: String,
     /// Environment variables passed to every docker command
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_env")]
     env: HashMap<String, String>,
 }
 
@@ -740,7 +795,7 @@ pub struct CheckDefinition {
     #[serde(default)]
     pub allow_failure: bool,
     /// Additional environment variables for this check (merged with global env)
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_env")]
     pub env: std::collections::HashMap<String, String>,
     /// Max runtime (`30s`, `10m`, `1h`); on expiry the process is killed and the
     /// check reports `TimedOut`. `None` = unbounded. Top-level `timeout:` fills it.
@@ -836,7 +891,7 @@ pub struct PreCommand {
     #[serde(default)]
     pub host: bool,
     /// Additional environment variables for this command (merged with global env)
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_env")]
     pub env: std::collections::HashMap<String, String>,
     /// Max runtime; expiry fails the pre-command (handled per `on_failure`).
     /// `None` = unbounded.
@@ -990,7 +1045,11 @@ struct LocalOverrides {
 struct DockerOverrides {
     #[serde(skip_serializing_if = "Option::is_none")]
     service: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_env_override",
+        skip_serializing_if = "Option::is_none"
+    )]
     env: Option<IndexMap<String, String>>,
 }
 
@@ -998,7 +1057,11 @@ struct DockerOverrides {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct EnvOverrides {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_env_override",
+        skip_serializing_if = "Option::is_none"
+    )]
     env: Option<IndexMap<String, String>>,
 }
 
@@ -3567,6 +3630,113 @@ checks:
             let env = load(&base, None).unwrap().docker().unwrap().env.clone();
             assert_eq!(env["V"], "1.10");
             assert_eq!(env["W"], "010");
+        }
+
+        /// Edge case: base config without `checks:` (each case adds its own)
+        const BASE: &str =
+            "version: 2\ngit:\n  base_branch: main\n  fallback_branch: HEAD~1\nfile_patterns: {}\n";
+
+        /// Keys that can never be env entries, as YAML double-quoted scalars
+        /// (the same text as their Debug form in errors)
+        const BAD_KEYS: [&str; 3] = ["\"\"", "\"A=B\"", "\"A\\0B\""];
+
+        /// Assert `err` is a config error naming `location` (serde path of
+        /// the map's parent), `what`, `file` and a line
+        fn assert_env_error(err: &anyhow::Error, location: &str, what: &str, file: &str) {
+            assert_eq!(crate::exit::code_for(err), crate::exit::CONFIG_ERROR);
+            let msg = format!("{err:#}");
+            assert!(msg.contains(&format!("{location}: `env`: ")), "{msg}");
+            assert!(msg.contains(what), "{msg}");
+            assert!(msg.contains(file), "{msg}");
+            assert!(msg.contains(" line "), "{msg}");
+        }
+
+        #[rstest]
+        #[case::local_env("runner: local\nlocal:\n  env: {K: x}\nchecks: {}\n", "local")]
+        #[case::local_env_of_docker_runner(
+            "docker:\n  project_dir: .\n  shell: sh\nlocal:\n  env: {K: x}\nchecks: {}\n",
+            "local"
+        )]
+        #[case::docker_env(
+            "docker:\n  project_dir: .\n  shell: sh\n  env: {K: x}\nchecks: {}\n",
+            "docker"
+        )]
+        #[case::docker_env_of_local_runner(
+            "runner: local\ndocker:\n  image: img\n  shell: sh\n  env: {K: x}\nchecks: {}\n",
+            "docker"
+        )]
+        #[case::check_env(
+            "runner: local\nchecks:\n  g:\n    checks:\n      c:\n        name: C\n        command: 'true'\n        env: {K: x}\n",
+            "checks.g.checks.c"
+        )]
+        #[case::pre_command_env(
+            "runner: local\nchecks:\n  g:\n    pre_commands:\n      - name: a\n        command: 'true'\n      - name: b\n        command: 'true'\n        env: {Z: y, K: x}\n    checks: {}\n",
+            "checks.g.pre_commands[1]"
+        )]
+        fn bad_env_key_rejected_naming_config_file(
+            #[case] rest: &str,
+            #[case] location: &str,
+            #[values(BAD_KEYS[0], BAD_KEYS[1], BAD_KEYS[2])] key: &str,
+        ) {
+            let base = format!("{BASE}{}", rest.replace('K', key));
+            let err = load(&base, None).expect_err("bad env key rejected");
+            assert_env_error(&err, location, &format!("key {key}"), "ci-tui.yaml");
+        }
+
+        #[test]
+        fn bad_env_key_in_config_file_does_not_blame_local_file() {
+            let base =
+                format!("{BASE}runner: local\nlocal:\n  env: {{\"A=B\": x}}\nchecks: {{}}\n");
+            let err = load(&base, Some("notify: true\n")).expect_err("bad env key rejected");
+            assert_env_error(&err, "local", "key \"A=B\"", "ci-tui.yaml");
+            assert!(!format!("{err:#}").contains(LOCAL_CONFIG_FILE), "{err:#}");
+        }
+
+        #[rstest]
+        #[case::docker_env(compose(), "docker:\n  env: {K: x}\n", "docker")]
+        #[case::local_env(local_runner(), "local:\n  env: {K: x}\n", "local")]
+        #[case::ignored_docker_env(local_runner(), "docker:\n  env: {K: x}\n", "docker")]
+        fn bad_env_key_in_local_file_rejected_naming_it(
+            #[case] base: String,
+            #[case] local: &str,
+            #[case] location: &str,
+            #[values(BAD_KEYS[0], BAD_KEYS[1], BAD_KEYS[2])] key: &str,
+        ) {
+            let local = local.replace('K', key);
+            let err = load(&base, Some(&local)).expect_err("bad env key rejected");
+            assert_env_error(&err, location, &format!("key {key}"), LOCAL_CONFIG_FILE);
+        }
+
+        #[rstest]
+        #[case::config_file(
+            format!("{BASE}runner: local\nchecks:\n  g:\n    checks:\n      c:\n        name: C\n        command: 'true'\n        env: {{A: \"x\\0y\"}}\n"),
+            None,
+            "checks.g.checks.c",
+            "ci-tui.yaml"
+        )]
+        #[case::local_file(
+            compose(),
+            Some("docker:\n  env: {A: \"x\\0y\"}\n"),
+            "docker",
+            LOCAL_CONFIG_FILE
+        )]
+        fn nul_in_env_value_rejected_naming_key(
+            #[case] base: String,
+            #[case] local: Option<&str>,
+            #[case] location: &str,
+            #[case] file: &str,
+        ) {
+            let err = load(&base, local).expect_err("NUL value rejected");
+            assert_env_error(&err, location, "value of key \"A\" contains NUL", file);
+        }
+
+        #[test]
+        fn non_identifier_env_keys_load() {
+            // Guard: anything an env entry can hold stays valid
+            let keys = "{A.B: x, A-B: x, 1A: x, \"-A\": x, A B: x, ü: x, \"K'$(x)\": x}";
+            let base = format!("{HEAD}runner: local\nlocal:\n  env: {keys}\n");
+            let config = load(&base, Some(&format!("local:\n  env: {keys}\n"))).unwrap();
+            assert_eq!(config.runner.env().len(), 7);
         }
 
         #[rstest]
