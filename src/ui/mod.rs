@@ -18,11 +18,13 @@
 //! - [`app`]: Application state management
 //! - [`dashboard`]: Rendering logic using ratatui widgets
 //! - [`external`]: Output in `$PAGER` / `$EDITOR` (`o` / `O`) and log saving (`w`)
+//! - [`interrupt`]: SIGINT quits like `q`, except while a viewer runs
 //! - [`notify`]: End-of-run bell + desktop notification (`notify` / `--notify`)
 
 pub mod app;
 pub mod dashboard;
 pub mod external;
+pub mod interrupt;
 pub mod notify;
 
 use crate::cache::{stamp_keys, ResultCache};
@@ -100,6 +102,8 @@ enum Message {
     Tick,
     /// `--watch`: checks a batch of saves affects ([`crate::watch`])
     Watch(WatchBatch),
+    /// SIGINT outside a viewer ([`interrupt`]): quit like `q`
+    Interrupt,
 }
 
 /// Events from spawned background tasks (fix, fix-all, retry, refresh)
@@ -1595,6 +1599,7 @@ fn handle_message(app: &mut App, msg: Message, tasks: &mut Tasks) -> Action {
             app.expire_status_message(std::time::Instant::now());
             Action::Continue
         }
+        Message::Interrupt => Action::Quit,
         Message::Tick => {
             app.needs_redraw = true;
             Action::Continue
@@ -1698,13 +1703,28 @@ fn report_run_end(
     }
 }
 
+/// Process exit code at quit and whether the quit interrupted the run (`q`
+/// / Ctrl-C / SIGINT before it settled; stderr then says `Interrupted`):
+/// [`App::exit_code`], but [`INTERRUPTED`](crate::exit::INTERRUPTED)
+/// instead of a pass when interrupted
+fn quit_outcome(app: &App) -> (i32, bool) {
+    // Keys (and SIGINT) are off while a viewer runs: never open at quit
+    let interrupted = !run_settled(app, false);
+    let code = match app.exit_code() {
+        crate::exit::SUCCESS if interrupted => crate::exit::INTERRUPTED,
+        code => code,
+    };
+    (code, interrupted)
+}
+
 /// `--exit-on-finish` quit due: the run settled (checked each loop turn, so
 /// it quits once a viewer exits or in-flight work ends)
 fn exit_due(app: &App, exit_on_finish: bool, viewer_open: bool) -> bool {
     exit_on_finish && run_settled(app, viewer_open)
 }
 
-/// Run the TUI; returns the process exit code (1 if any check failed).
+/// Run the TUI; returns the process exit code ([`quit_outcome`]: 1 if any check
+/// failed, 130 when quit before the run settled).
 /// `startup_warnings` (test discovery, docker preflight) are shown in the footer until a
 /// keypress, since stderr is hidden behind the alternate screen.
 /// `options.filter_notice` (`--only` / `--group`) stays in the header.
@@ -1726,12 +1746,8 @@ pub async fn run(
 
     // Install panic hook to restore terminal on panic
     install_panic_hook();
-    // Ctrl-C is a key event in raw mode; SIGINT only arrives with the TUI
-    // suspended (Ctrl-C in `$PAGER`, sent to the whole foreground process
-    // group) and must not kill ci-tui. A registered handler keeps the
-    // default action off for the TUI's lifetime (external `kill -INT` too).
-    #[cfg(unix)]
-    let _sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt());
+    // SIGINT quits like `q`, not while a viewer runs (see `interrupt`)
+    let mut interrupts = interrupt::Interrupts::register();
 
     // Setup terminal; the guard restores it on any early return below
     let (_terminal_guard, mut terminal) = setup_terminal()?;
@@ -1790,6 +1806,11 @@ pub async fn run(
                 _ => Message::Resize,
             },
 
+            // `kill -INT`: quit like `q` (Ctrl-C in a viewer is the viewer's)
+            () = interrupts.recv(), if interrupts.armed() && viewer_task.is_none() => {
+                Message::Interrupt
+            }
+
             // Viewer exited: restore the TUI, read keys again, repaint as
             // after a resize (the terminal may have been resized meanwhile)
             outcome = async { (&mut viewer_task.as_mut().expect("guarded").1).await },
@@ -1798,6 +1819,7 @@ pub async fn run(
                 let (viewer, _) = viewer_task.take().expect("guarded");
                 finish_viewer(&mut terminal, &mut app, viewer, outcome)?;
                 (keyboard, input_rx) = KeyboardThread::start();
+                interrupts.viewer_closed();
                 Message::Resize
             }
 
@@ -1883,6 +1905,13 @@ pub async fn run(
     let _ = runner_handle.await;
     while tasks.set.join_next().await.is_some() {}
 
+    quit(terminal, &app)
+}
+
+/// Last step of every quit (`q`, Ctrl-C, SIGINT, `--exit-on-finish`):
+/// restore the terminal, print the summary, plus `Interrupted` on stderr
+/// for a quit before the run settled; returns the [`quit_outcome`] code
+fn quit(mut terminal: Terminal<CrosstermBackend<io::Stdout>>, app: &App) -> Result<i32> {
     // Restore terminal: use the backend's own stdout handle to ensure
     // LeaveAlternateScreen goes through the same IO path as all TUI writes.
     leave_tui(terminal.backend_mut())?;
@@ -1890,11 +1919,14 @@ pub async fn run(
     // Drop terminal before printing to ensure all backend IO is flushed
     drop(terminal);
 
-    // Print summary
-    print_summary(&app);
-
-    // Non-zero exit on failure so `ci-tui && git push` is safe (terminal already restored)
-    Ok(app.exit_code())
+    let (code, interrupted) = quit_outcome(app);
+    print_summary(app);
+    if interrupted {
+        crate::color::ceprint!("\nInterrupted\n");
+    }
+    // Non-zero exit on failure / quit mid-run so `ci-tui && git push` is
+    // safe (terminal already restored)
+    Ok(code)
 }
 
 /// Run outcome line: same wording as the finished dashboard header
@@ -2980,8 +3012,56 @@ checks:
         app.fix.running = true;
         assert!(!exit_due(&app, true, false), "fix in flight");
         app.fix.running = false;
+        app.fix.all_running = true;
+        assert!(!exit_due(&app, true, false), "fix all in flight");
+        app.fix.all_running = false;
         app.run.refresh_pending = true;
         assert!(!exit_due(&app, true, false), "'R' refresh replaces the run");
+    }
+
+    #[rstest::rstest]
+    #[case::plain(false)]
+    #[case::help_open(true)]
+    fn test_sigint_message_quits_like_q(#[case] help_visible: bool) {
+        let config = test_config();
+        let mut app = make_test_app(&config);
+        app.view.help_visible = help_visible;
+        let (mut tasks, _rx) = make_test_tasks(&config);
+        let action = handle_message(&mut app, Message::Interrupt, &mut tasks);
+        assert!(matches!(action, Action::Quit), "SIGINT did not quit");
+    }
+
+    /// App with one check `lint` in `status`; the runner sent `AllFinished`
+    /// if `all_finished`
+    fn quit_app(status: CheckStatus, all_finished: bool) -> App {
+        let config = test_config();
+        let mut app = make_test_app_with_checks(&config, vec![make_test_check("lint", "fast")]);
+        app.results.get_mut("lint").unwrap().status = status;
+        app.run.all_finished = all_finished;
+        app
+    }
+
+    #[rstest::rstest]
+    #[case::settled_passed(CheckStatus::Passed, true, (crate::exit::SUCCESS, false))]
+    #[case::settled_failed(CheckStatus::Failed, true, (crate::exit::CHECKS_FAILED, false))]
+    #[case::settled_cancelled(CheckStatus::Cancelled, true, (crate::exit::SUCCESS, false))]
+    #[case::pending(CheckStatus::Pending, false, (crate::exit::INTERRUPTED, true))]
+    #[case::retry_running(CheckStatus::Running, true, (crate::exit::INTERRUPTED, true))]
+    #[case::failed_unsettled(CheckStatus::Failed, false, (crate::exit::CHECKS_FAILED, true))]
+    fn test_quit_outcome(
+        #[case] status: CheckStatus,
+        #[case] all_finished: bool,
+        #[case] outcome: (i32, bool),
+    ) {
+        assert_eq!(quit_outcome(&quit_app(status, all_finished)), outcome);
+    }
+
+    #[test]
+    fn test_quit_outcome_allowed_failure_unsettled() {
+        let config = test_config();
+        let mut app = make_test_app_with_checks(&config, vec![allowed_check("lint", "fast")]);
+        app.results.get_mut("lint").unwrap().status = CheckStatus::Failed;
+        assert_eq!(quit_outcome(&app), (crate::exit::INTERRUPTED, true));
     }
 
     #[test]

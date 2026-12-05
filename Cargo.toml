@@ -67,6 +67,11 @@ strip = true
 codegen-units = 1
 panic = "abort"
 
+# TUI SIGINT flag (`ui::interrupt`): already in Cargo.lock via crossterm, no
+# new crate to build
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.3"
+
 [dev-dependencies]
 # Test framework extensions
 mockall = "0.15"              # Trait-based mocking with #[automock]

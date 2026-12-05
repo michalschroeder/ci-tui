@@ -1812,11 +1812,13 @@ impl App {
         counts
     }
 
-    /// Process exit code at quit: [`CHECKS_FAILED`](crate::exit::CHECKS_FAILED)
+    /// The checks' exit code: [`CHECKS_FAILED`](crate::exit::CHECKS_FAILED)
     /// if any check without `allow_failure` failed (checks a failed group
     /// pre-command blocked included), else
     /// [`SUCCESS`](crate::exit::SUCCESS) (matches simple mode). Pending and
-    /// cancelled checks and allowed failures do not fail it.
+    /// cancelled checks and allowed failures do not fail it. The process
+    /// exit code at quit also depends on whether the run settled
+    /// (`ui::quit_outcome`).
     pub fn exit_code(&self) -> i32 {
         if self.count_by_status().failed > 0 {
             crate::exit::CHECKS_FAILED
