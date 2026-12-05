@@ -41,7 +41,7 @@ jobs:
             ${{ runner.os }}-cargo-unit-
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@e800962fea8b802cd1bd32c4e6f08fbda4bb0048 # nextest
+        uses: taiki-e/install-action@9ac8eb8524181110c3ce1b7e409e8fee720b6427 # nextest
 
       - name: Run unit tests
         run: cargo nextest run --locked --lib --profile ci
@@ -70,7 +70,7 @@ jobs:
             ${{ runner.os }}-cargo-integration-
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@e800962fea8b802cd1bd32c4e6f08fbda4bb0048 # nextest
+        uses: taiki-e/install-action@9ac8eb8524181110c3ce1b7e409e8fee720b6427 # nextest
 
       - name: Run integration tests
         run: cargo nextest run --locked --features test --test '*' --profile ci
@@ -126,10 +126,10 @@ jobs:
             ${{ runner.os }}-cargo-coverage-
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@c2e5d2ce8920c881761c4cabb41434daa1f95687 # cargo-llvm-cov
+        uses: taiki-e/install-action@d7fc31c26763d448f2a8836afda46149eac7705d # cargo-llvm-cov
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@e800962fea8b802cd1bd32c4e6f08fbda4bb0048 # nextest
+        uses: taiki-e/install-action@9ac8eb8524181110c3ce1b7e409e8fee720b6427 # nextest
 
       - name: Generate coverage report
         run: cargo llvm-cov nextest --locked --features test --lcov --output-path lcov.info
