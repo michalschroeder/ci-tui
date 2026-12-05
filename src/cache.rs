@@ -8,7 +8,8 @@
 //! tests, the `file_pattern` matches `files_filter` dropped, so editing
 //! only a fixture re-runs its tests, and the deleted paths either trigger
 //! matches, so deleting a file re-runs its checks) + hash of the config
-//! text as written and its local overrides (minus the UI-only `notify`).
+//! text as written and its local overrides (minus the UI-only `notify`),
+//! plus the plain-image mount with its `${VAR}`s expanded.
 //! Every file is read under the execution root, where all paths resolve:
 //! git lists changed files relative to it, `--files` are rewritten relative
 //! to it, test discovery finds tests there. A deletion git listed
@@ -21,7 +22,7 @@
 //! edited, deleted or restored during the run are not cached).
 //!
 //! Only these inputs count: edits elsewhere (`Cargo.toml`, unchanged files
-//! the changed ones use, a new base ref, the docker image, env) do not
+//! the changed ones use, a new base ref, the docker image, other env) do not
 //! invalidate a pass. `--no-cache`, or `r` in the TUI, runs it anyway.
 //!
 //! Store ([`ResultCache`]): `<git dir>/ci-tui/results.json` maps check id to
@@ -38,7 +39,7 @@
 //! one cache miss per check; 64 bits make a false hit negligible.
 
 use crate::checks::CheckToRun;
-use crate::config::CiConfig;
+use crate::config::{CiConfig, DockerMode};
 use crate::git::{is_absent, ChangedFiles};
 use crate::runner::{CheckResult, CheckStatus};
 use std::borrow::Borrow;
@@ -125,7 +126,7 @@ pub(crate) fn stamp_keys(
     };
     for check in checks {
         let inputs = input_paths(check, exec_root);
-        let config_hash = config.source_hash;
+        let config_hash = config_hash(config);
         check.cache_key =
             key_value(check, &inputs, config_hash, &mut hashed).map(|value| CacheKey {
                 value,
@@ -133,6 +134,21 @@ pub(crate) fn stamp_keys(
                 config_hash,
             });
     }
+}
+
+/// Hash of the config text ([`CiConfig::source_hash`]) and, in plain-image
+/// mode, the mount `docker run` gets
+/// ([`crate::config::ImageConfig::expanded_mount`]): a
+/// pass with another `${VAR}` value mounted other files, so it must not
+/// match. (A non-UTF-8 value never gets this far: preflight exits 3.)
+fn config_hash(config: &CiConfig) -> u64 {
+    let mount = match config.docker().map(|docker| &docker.mode) {
+        Some(DockerMode::Image(image)) => image.expanded_mount(),
+        _ => None,
+    };
+    let mut hasher = DefaultHasher::new();
+    (config.source_hash, mount).hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Input files `check`'s key covers, under `exec_root`: its files (changed

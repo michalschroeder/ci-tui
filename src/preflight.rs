@@ -58,10 +58,12 @@ pub async fn run(
     .await
 }
 
-/// Startup Docker checks via `executor`, fatal ones only when commands would
-/// run in docker mode (`needed`): plain image [`mount_vars_set`] (no docker
-/// command), [`docker_reachable`], compose [`compose_services`] (probes wait
-/// `timeout`); then the [`docker_warnings`] for `checks` and `changed_files`.
+/// Startup Docker checks via `executor`: plain image [`mount_utf8`] always
+/// (a later TUI run or cached pass would use the mount too), the other fatal
+/// ones only when commands would run in docker mode (`needed`): plain image
+/// [`mount_vars_set`] (no docker command), [`docker_reachable`], compose
+/// [`compose_services`] (probes wait `timeout`); then the
+/// [`docker_warnings`] for `checks` and `changed_files`.
 pub async fn run_with(
     config: &CiConfig,
     needed: bool,
@@ -72,6 +74,9 @@ pub async fn run_with(
     timeout: Duration,
 ) -> anyhow::Result<Vec<String>> {
     let target = &config.runner;
+    if let Some(DockerMode::Image(image)) = config.docker().map(|d| &d.mode) {
+        mount_utf8(image)?;
+    }
     let mode = match target {
         ExecTarget::Docker(docker) if needed => Some(&docker.mode),
         _ => None,
@@ -88,25 +93,39 @@ pub async fn run_with(
 }
 
 /// Err naming every `docker.volume_mount` `${VAR}` whose value is not valid
-/// UTF-8 ([`ImageConfig::non_utf8_mount_vars`]: it would mount another
-/// path), else every unset or empty one that leaves a section empty
-/// ([`ImageConfig::blank_mount_vars`]): `docker run` refuses to start
+/// UTF-8 ([`ImageConfig::non_utf8_mount_vars`]): commands are text, so the
+/// mount would name another path. Checked whatever runs: the environment is
+/// fixed for the process, and a TUI `t` run or a cached pass uses it too.
+fn mount_utf8(image: &ImageConfig) -> anyhow::Result<()> {
+    let not_utf8 = image.non_utf8_mount_vars();
+    if not_utf8.is_empty() {
+        return Ok(());
+    }
+    let uses: Vec<String> = not_utf8
+        .iter()
+        .map(|name| format!("`${{{name}}}`, whose value is not valid UTF-8"))
+        .collect();
+    anyhow::bail!(
+        "docker.volume_mount uses {} (ci-tui cannot pass it to `docker run` unchanged)",
+        uses.join(", and ")
+    )
+}
+
+/// Err naming every unset or empty `docker.volume_mount` `${VAR}` that
+/// leaves a section empty ([`ImageConfig::blank_mount_vars`]), else Err
+/// when the expanded mount still has an empty section (a value holding a
+/// `:`, `${A}${B}:ro` with `A=/src:`): `docker run` refuses to start
 /// (`invalid spec: :/app`), failing every check the same way.
 fn mount_vars_set(image: &ImageConfig) -> anyhow::Result<()> {
-    let not_utf8 = image.non_utf8_mount_vars();
-    if !not_utf8.is_empty() {
-        let uses: Vec<String> = not_utf8
-            .iter()
-            .map(|name| format!("`${{{name}}}`, whose value is not valid UTF-8"))
-            .collect();
-        anyhow::bail!(
-            "docker.volume_mount uses {} (ci-tui cannot pass it to `docker run` unchanged)",
-            uses.join(", and ")
-        );
-    }
     let blank = image.blank_mount_vars();
     if blank.is_empty() {
-        return Ok(());
+        return match image.expanded_mount() {
+            Some(mount) if mount.split(':').any(str::is_empty) => anyhow::bail!(
+                "docker.volume_mount expands to `{mount}`, which has an empty section \
+                 (`docker run` takes `src:dst[:opts]`)"
+            ),
+            _ => Ok(()),
+        };
     }
     let uses: Vec<String> = blank
         .iter()
@@ -388,9 +407,10 @@ async fn exec_probe(
 }
 
 /// Warning for plain-image `docker run` of `config.image`: no
-/// `docker.volume_mount`, or its destination (`src:dst[:opts]`) is not
-/// `docker.work_dir`, so `{files}` would not resolve. The destination is
-/// read from the mount as `docker run` gets it (`${VAR}` expanded).
+/// `docker.volume_mount`, a mount without a host source (a lone `/app`:
+/// docker mounts an empty anonymous volume), or its destination
+/// (`src:dst[:opts]`) is not `docker.work_dir`, so `{files}` would not
+/// resolve. Read from the mount as `docker run` gets it (`${VAR}` expanded).
 fn image_mount_warning(config: &ImageConfig) -> Option<String> {
     let work_dir = config.working_dir().trim_end_matches('/');
     let image = &config.image;
@@ -400,7 +420,14 @@ fn image_mount_warning(config: &ImageConfig) -> Option<String> {
              (e.g. `.:{work_dir}`, matching `docker.work_dir`)"
         ));
     };
-    let dst = mount.split(':').nth(1)?.trim_end_matches('/');
+    let Some(dst) = mount.split(':').nth(1) else {
+        return Some(format!(
+            "`docker run` of `{image}` gets `docker.volume_mount` `{mount}` without a host \
+             dir: docker mounts an empty volume there, not the project dir (e.g. \
+             `.:{work_dir}`)"
+        ));
+    };
+    let dst = dst.trim_end_matches('/');
     (dst != work_dir).then(|| {
         format!(
             "`docker run` of `{image}` mounts the project dir at `{dst}` but runs in \

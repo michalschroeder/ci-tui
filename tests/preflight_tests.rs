@@ -963,3 +963,76 @@ async fn setup_not_checked_in_local_mode_or_when_not_needed() {
         .unwrap();
     }
 }
+
+/// A non-UTF-8 mount var fails even when nothing needs docker at startup:
+/// a TUI `t` run (only on-demand checks selected) or a cached pass would
+/// mount the lossy path later
+#[tokio::test]
+async fn non_utf8_volume_mount_var_fails_when_nothing_needs_docker() {
+    use std::os::unix::ffi::OsStrExt;
+    let name = "CI_TUI_TEST_PF_LATIN1_UNNEEDED";
+    std::env::set_var(name, std::ffi::OsStr::from_bytes(b"/home/caf\xe9"));
+    let mut mock = MockCommandExecutor::new();
+    mock.expect_running_container().never();
+    mock.expect_execute().never();
+    let config = image_config(Some("${CI_TUI_TEST_PF_LATIN1_UNNEEDED}:/app"));
+
+    let result = run_with(
+        &config,
+        false,
+        root(),
+        &default_check(),
+        &[],
+        &mock,
+        TIMEOUT,
+    )
+    .await;
+
+    let msg = setup_error(result);
+    let expected = format!("`${{{name}}}`, whose value is not valid UTF-8");
+    assert!(msg.contains(&expected), "{msg}");
+}
+
+/// A var value holding `:` can empty a section only after expansion
+/// (`/src::ro`): the template check passes, the expanded one fails
+#[tokio::test]
+async fn expanded_mount_with_empty_section_fails_before_any_docker_command() {
+    std::env::set_var("CI_TUI_TEST_PF_COLON_PREFIX", "/src:");
+    std::env::remove_var("CI_TUI_TEST_PF_COLON_DEST");
+    let seen = Seen::default();
+    let mount = "${CI_TUI_TEST_PF_COLON_PREFIX}${CI_TUI_TEST_PF_COLON_DEST}:ro";
+
+    let result = setup(
+        &image_config(Some(mount)),
+        &default_check(),
+        &recording_mock(&seen),
+    )
+    .await;
+
+    let msg = setup_error(result);
+    assert!(
+        msg.contains("docker.volume_mount expands to `/src::ro`, which has an empty section"),
+        "{msg}"
+    );
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "{:?}",
+        seen.lock().unwrap()
+    );
+}
+
+/// A mount that expands to a lone destination is an empty anonymous volume,
+/// not the project dir
+#[tokio::test]
+async fn image_mount_without_host_source_warns() {
+    std::env::set_var("CI_TUI_TEST_PF_WARN_DST_ONLY", "/app");
+
+    let mount = image(Some("${CI_TUI_TEST_PF_WARN_DST_ONLY}"));
+    let warnings = warnings_for(&mount, &image_mock()).await;
+
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("gets `docker.volume_mount` `/app` without a host dir"),
+        "{warnings:?}"
+    );
+}

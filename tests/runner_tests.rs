@@ -202,7 +202,7 @@ mod build_docker_run_command_tests {
 
         assert_eq!(
             cmd,
-            "docker run --rm --name n -v .:/build -w /app alpine:3 bash -c 'true'"
+            "docker run --rm --name n -v .:/build -w /app -- alpine:3 bash -c 'true'"
         );
     }
 
