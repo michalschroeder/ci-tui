@@ -286,6 +286,25 @@ async fn image_mount_target_mismatch_warns() {
     assert!(warnings[0].contains("/app"), "{warnings:?}");
 }
 
+/// The destination is compared as `docker run` gets it: `${VAR}` expanded
+#[tokio::test]
+async fn image_mount_destination_var_is_expanded() {
+    std::env::set_var("CI_TUI_TEST_PF_WARN_DST_APP", "/app");
+    std::env::set_var("CI_TUI_TEST_PF_WARN_DST_OTHER", "/other");
+
+    let same = image(Some("/src:${CI_TUI_TEST_PF_WARN_DST_APP}"));
+    let warnings = warnings_for(&same, &image_mock()).await;
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    let other = image(Some("/src:${CI_TUI_TEST_PF_WARN_DST_OTHER}"));
+    let warnings = warnings_for(&other, &image_mock()).await;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("mounts the project dir at `/other`"),
+        "{warnings:?}"
+    );
+}
+
 #[tokio::test]
 async fn image_mode_warns_once_for_many_checks() {
     let checks = vec![
@@ -823,6 +842,39 @@ async fn every_blank_volume_mount_var_is_named() {
     );
     assert!(!msg.contains("MULTI_EMPTY=$PWD"), "{msg}");
     assert!(!msg.contains("MULTI_SET"), "{msg}");
+}
+
+/// A non-UTF-8 value cannot reach `docker run` unchanged (commands are
+/// text): exit 3 naming it, whatever its mount section holds besides
+#[rstest::rstest]
+#[case::whole_source("CI_TUI_TEST_PF_LATIN1_SRC", "${CI_TUI_TEST_PF_LATIN1_SRC}:/app")]
+#[case::next_to_text("CI_TUI_TEST_PF_LATIN1_TXT", "/src${CI_TUI_TEST_PF_LATIN1_TXT}:/app")]
+#[tokio::test]
+async fn non_utf8_volume_mount_var_fails_before_any_docker_command(
+    #[case] name: &str,
+    #[case] mount: &str,
+) {
+    use std::os::unix::ffi::OsStrExt;
+    std::env::set_var(name, std::ffi::OsStr::from_bytes(b"/home/caf\xe9"));
+    let seen = Seen::default();
+
+    let result = setup(
+        &image_config(Some(mount)),
+        &default_check(),
+        &recording_mock(&seen),
+    )
+    .await;
+
+    assert!(result.is_err(), "non-UTF-8 value accepted: {result:?}");
+    let msg = setup_error(result);
+    let expected =
+        format!("docker.volume_mount uses `${{{name}}}`, whose value is not valid UTF-8");
+    assert!(msg.contains(&expected), "{msg}");
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "{:?}",
+        seen.lock().unwrap()
+    );
 }
 
 /// Blank vars that are not the whole mount source: named, no `$PWD` guess

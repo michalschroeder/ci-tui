@@ -87,11 +87,23 @@ pub async fn run_with(
     Ok(docker_warnings(target, checks, changed_files, root, executor).await)
 }
 
-/// Err naming every unset or empty `${VAR}` that leaves a
-/// `docker.volume_mount` section empty ([`ImageConfig::blank_mount_vars`]):
-/// `docker run` refuses to start (`invalid spec: :/app`), failing every
-/// check the same way.
+/// Err naming every `docker.volume_mount` `${VAR}` whose value is not valid
+/// UTF-8 ([`ImageConfig::non_utf8_mount_vars`]: it would mount another
+/// path), else every unset or empty one that leaves a section empty
+/// ([`ImageConfig::blank_mount_vars`]): `docker run` refuses to start
+/// (`invalid spec: :/app`), failing every check the same way.
 fn mount_vars_set(image: &ImageConfig) -> anyhow::Result<()> {
+    let not_utf8 = image.non_utf8_mount_vars();
+    if !not_utf8.is_empty() {
+        let uses: Vec<String> = not_utf8
+            .iter()
+            .map(|name| format!("`${{{name}}}`, whose value is not valid UTF-8"))
+            .collect();
+        anyhow::bail!(
+            "docker.volume_mount uses {} (ci-tui cannot pass it to `docker run` unchanged)",
+            uses.join(", and ")
+        );
+    }
     let blank = image.blank_mount_vars();
     if blank.is_empty() {
         return Ok(());
@@ -377,11 +389,12 @@ async fn exec_probe(
 
 /// Warning for plain-image `docker run` of `config.image`: no
 /// `docker.volume_mount`, or its destination (`src:dst[:opts]`) is not
-/// `docker.work_dir`, so `{files}` would not resolve.
+/// `docker.work_dir`, so `{files}` would not resolve. The destination is
+/// read from the mount as `docker run` gets it (`${VAR}` expanded).
 fn image_mount_warning(config: &ImageConfig) -> Option<String> {
     let work_dir = config.working_dir().trim_end_matches('/');
     let image = &config.image;
-    let Some(mount) = &config.volume_mount else {
+    let Some(mount) = config.expanded_mount() else {
         return Some(format!(
             "`docker run` of `{image}` has no project dir mount: set `docker.volume_mount` \
              (e.g. `.:{work_dir}`, matching `docker.work_dir`)"

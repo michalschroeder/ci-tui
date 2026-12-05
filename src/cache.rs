@@ -57,9 +57,10 @@ const LOCK_FILE: &str = "results.lock";
 /// every key. Bump when how commands are built or run changes: a pass an
 /// older build recorded may not hold for this one, so its entries must stop
 /// matching (1: env keys like `A.B` reach commands, #318; 2: `host: true`
-/// pre-commands get their env, ignored under `runner: local`, #314; before,
+/// pre-commands get their env, ignored under `runner: local`, #314; 3:
+/// plain-image mount / work_dir / image passed verbatim, #313; before,
 /// unversioned)
-const KEY_VERSION: u32 = 2;
+const KEY_VERSION: u32 = 3;
 
 /// Result cache key of a check ([`CheckToRun::cache_key`]), with what it
 /// takes to recompute it when the run finishes

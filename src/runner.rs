@@ -615,7 +615,8 @@ fn process_token() -> &'static str {
 
 /// `docker run` of `image.image` (plain-image mode): `docker run --rm --name
 /// <name> [-v mount] [--user <user>] [-e 'K=V' ...] -w <work_dir> <image>
-/// <shell> -c '<cmd>'`.
+/// <shell> -c '<cmd>'`. Mount (expanded), work_dir and image are quoted: one
+/// argument each, never evaluated by the shell running the line (#313).
 /// `name` lets cancel/timeout `docker kill` the container.
 pub fn build_docker_run_command(
     image: &ImageConfig,
@@ -625,11 +626,11 @@ pub fn build_docker_run_command(
     name: &str,
 ) -> String {
     let mut parts = vec![format!("docker run --rm --name {name}")];
-    parts.extend(image.volume_args());
+    parts.extend(image.expanded_mount().map(|m| format!("-v {}", quote(&m))));
     parts.extend(image.run_user().map(|u| format!("--user {}", quote(&u))));
     parts.extend(env_assignments(env).map(|a| format!("-e {a}")));
-    parts.push(format!("-w {}", image.working_dir()));
-    parts.push(image.image.clone());
+    parts.push(format!("-w {}", quote(image.working_dir())));
+    parts.push(quote(&image.image));
     parts.push(format!("{shell} -c {}", single_quote(command)));
     parts.join(" ")
 }
