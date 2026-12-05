@@ -851,7 +851,7 @@ mod check_runner_tests {
 
     /// Compose mode: `docker compose`'s warning lines are dropped from a
     /// pre-command's output (local keeps them:
-    /// `local_pre_command_keeps_docker_warning_lines`)
+    /// `host_run_pre_command_keeps_docker_warning_lines`)
     #[tokio::test]
     async fn compose_pre_command_drops_docker_warning_lines() {
         let mut mock = MockCommandExecutor::new();
@@ -1781,13 +1781,27 @@ mod timeout_tests {
         timeout: Option<Duration>,
         max_lines: usize,
     ) -> (PreCommandOutcome, String) {
+        pre_command_finished_in(command, timeout, max_lines, |config| {
+            config.runner = local_sh()
+        })
+        .await
+    }
+
+    /// [`pre_command_finished`] in the default (compose) config `setup`
+    /// adjusts; the pre-command runs real, so `setup` must put it on the host
+    async fn pre_command_finished_in(
+        command: &str,
+        timeout: Option<Duration>,
+        max_lines: usize,
+        setup: impl FnOnce(&mut ci_tui::config::CiConfig),
+    ) -> (PreCommandOutcome, String) {
         let mut config = ConfigBuilder::new()
             .with_pre_command("lint", "setup", command)
             .with_check("lint", "ok", CheckBuilder::new("Ok", "true").build())
             .build();
         config.checks["lint"].pre_commands[0].timeout = timeout;
         config.max_output_lines = max_lines;
-        config.runner = local_sh();
+        setup(&mut config);
         let runner =
             CheckRunner::with_executor(config, Path::new("/tmp"), Arc::new(RealCommandExecutor));
         let (tx, rx) = tokio::sync::mpsc::channel(100);
@@ -1862,6 +1876,35 @@ mod timeout_tests {
         assert_eq!(output, "… 8 lines truncated\n9\n10\ntimed out after 0s");
     }
 
+    /// #279 review: a trailing blank line is a kept line, counted by the
+    /// cap and kept before the reason
+    #[tokio::test]
+    async fn timed_out_pre_command_keeps_trailing_blank_line() {
+        let command = "echo first; echo >&2; sleep 30";
+
+        let (_, output) = pre_command_finished(command, Some(SHORT), 1).await;
+
+        assert_eq!(output, "… 1 lines truncated\n\ntimed out after 0s");
+    }
+
+    /// #279 review: a command's own line that reads like the runner's
+    /// truncation marker is output, kept in its stream and place
+    #[rstest::rstest]
+    #[case::exited("exit 1", None, "")]
+    #[case::timed_out("sleep 30", Some(SHORT), "\ntimed out after 0s")]
+    #[tokio::test]
+    async fn pre_command_keeps_literal_marker_line(
+        #[case] end: &str,
+        #[case] timeout: Option<Duration>,
+        #[case] rest: &str,
+    ) {
+        let command = format!("echo stdout; printf '… 4 lines truncated\\nreal\\n' >&2; {end}");
+
+        let (_, output) = pre_command_finished(&command, timeout, 100).await;
+
+        assert_eq!(output, format!("stdout\n… 4 lines truncated\nreal{rest}"));
+    }
+
     /// Empty state: nothing printed, the reason alone (also under a 0 cap)
     #[rstest::rstest]
     #[case::default_cap(100)]
@@ -1891,23 +1934,32 @@ mod timeout_tests {
         assert_eq!(output, "out\nerr");
     }
 
-    /// #279: only compose mode's `docker compose` prints Docker warning
-    /// lines; a local pre-command's line like one is its own output, kept
+    /// #279: only a command `docker compose` runs gets Docker warning
+    /// lines from it; a host-run pre-command's line like one (`runner:
+    /// local`, or `host: true` in a compose project) is its own output, kept
     /// whether it exits or times out (compose:
     /// `compose_pre_command_drops_docker_warning_lines`)
     #[rstest::rstest]
     #[case::exited("exit 1", None, "real")]
     #[case::timed_out("sleep 30", Some(SHORT), "real\ntimed out after 0s")]
     #[tokio::test]
-    async fn local_pre_command_keeps_docker_warning_lines(
+    async fn host_run_pre_command_keeps_docker_warning_lines(
         #[case] end: &str,
         #[case] timeout: Option<Duration>,
         #[case] rest: &str,
+        #[values(false, true)] compose_host: bool,
     ) {
         let warning = "WARN: FOO variable is not set. Defaulting to a blank string.";
         let command = format!("echo '{warning}' >&2; echo real >&2; {end}");
 
-        let (_, output) = pre_command_finished(&command, timeout, 100).await;
+        let (_, output) = pre_command_finished_in(&command, timeout, 100, |config| {
+            if compose_host {
+                config.checks["lint"].pre_commands[0].host = true;
+            } else {
+                config.runner = local_sh();
+            }
+        })
+        .await;
 
         assert_eq!(output, format!("{warning}\n{rest}"));
     }
