@@ -61,11 +61,11 @@ pub const OUTPUT_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Where a running command's live output chunks go: a
 /// [`RunnerEvent::CheckOutput`] for one check, or nowhere ([`Self::none`]:
-/// pre-commands, fixes, simple mode). [`execute_command_with_executor`]
-/// runs its command with a sink derived from the caller's
-/// ([`Self::for_command`]): Docker warning lines dropped in compose mode
-/// only, and under a timeout a copy of the chunks kept, so a timed-out
-/// command's output so far is not lost.
+/// pre-commands, fixes, simple mode). Every command runs through
+/// [`run_capped`] with a sink derived from the caller's (pre-commands:
+/// [`Self::none`]) by [`Self::for_command`]: Docker warning lines dropped in
+/// compose mode only, and under a timeout a copy of the chunks kept, so a
+/// timed-out command's output so far is not lost.
 #[derive(Clone, Default, Debug)]
 pub struct OutputSink {
     /// Check id and channel of the live chunks
@@ -112,6 +112,33 @@ impl OutputSink {
         }
     }
 
+    /// Capture one chunk (Docker warning lines dropped from `stderr` in
+    /// compose mode) without sending it live: the output a command left
+    /// unsent when its run was dropped (timeout), see [`read_streaming`]
+    fn capture(&self, stdout: &str, stderr: String) {
+        self.keep(stdout, &self.filtered(stderr));
+    }
+
+    /// `stderr` without Docker warning lines when this sink drops them
+    fn filtered(&self, stderr: String) -> String {
+        if !self.filter_docker_warnings {
+            return stderr;
+        }
+        stderr
+            .split_inclusive('\n')
+            .filter(|line| !is_docker_warning(line))
+            .collect()
+    }
+
+    /// Append a filtered chunk to the capture, if any
+    fn keep(&self, stdout: &str, stderr: &str) {
+        if let Some((buf, max_lines)) = &self.capture {
+            let mut buf = buf.lock().unwrap_or_else(|e| e.into_inner());
+            append_output(&mut buf.0, stdout, *max_lines);
+            append_output(&mut buf.1, stderr, *max_lines);
+        }
+    }
+
     /// (stdout, stderr) captured so far; empty without a capture
     fn captured(&self) -> (String, String) {
         match &self.capture {
@@ -124,22 +151,11 @@ impl OutputSink {
     /// mode), capturing it when the sink captures. Skipped when empty; send
     /// errors (receiver gone) are ignored.
     pub async fn send(&self, stdout: String, stderr: String) {
-        let stderr: String = if self.filter_docker_warnings {
-            stderr
-                .split_inclusive('\n')
-                .filter(|line| !is_docker_warning(line))
-                .collect()
-        } else {
-            stderr
-        };
+        let stderr = self.filtered(stderr);
         if stdout.is_empty() && stderr.is_empty() {
             return;
         }
-        if let Some((buf, max_lines)) = &self.capture {
-            let mut buf = buf.lock().unwrap_or_else(|e| e.into_inner());
-            append_output(&mut buf.0, &stdout, *max_lines);
-            append_output(&mut buf.1, &stderr, *max_lines);
-        }
+        self.keep(&stdout, &stderr);
         let Some((check_id, tx)) = &self.live else {
             return;
         };
@@ -303,7 +319,9 @@ impl CommandExecutor for CachingExecutor {
 
 /// Read `child`'s piped stdout/stderr to EOF, streaming complete lines to
 /// `sink` every [`OUTPUT_FLUSH_INTERVAL`] (rest flushed at EOF), then wait
-/// for it. Returns the exit status and the full raw output.
+/// for it. Returns the exit status and the full raw output. Dropped before
+/// EOF (timeout), the output not sent yet, an unterminated last line
+/// included, goes to the sink's capture ([`ReadBuffers`]).
 ///
 /// Raw bytes are buffered and decoded only per chunk, so the returned
 /// output is byte-identical to `wait_with_output`. Chunks end on `\n`, so
@@ -314,39 +332,86 @@ async fn read_streaming(
 ) -> std::io::Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
-    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-    let (mut out_sent, mut err_sent) = (0, 0);
+    let mut bufs = ReadBuffers::new(sink);
     let mut flush = tokio::time::interval(OUTPUT_FLUSH_INTERVAL);
     flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     while out_pipe.is_some() || err_pipe.is_some() {
-        stdout.reserve(READ_CHUNK_BYTES);
-        stderr.reserve(READ_CHUNK_BYTES);
+        bufs.stdout.reserve(READ_CHUNK_BYTES);
+        bufs.stderr.reserve(READ_CHUNK_BYTES);
         // `read_buf` is cancel safe: a losing branch loses no bytes
         tokio::select! {
-            n = read_some(&mut out_pipe, &mut stdout) => {
+            n = read_some(&mut out_pipe, &mut bufs.stdout) => {
                 if n? == 0 {
                     out_pipe = None;
                 }
             }
-            n = read_some(&mut err_pipe, &mut stderr) => {
+            n = read_some(&mut err_pipe, &mut bufs.stderr) => {
                 if n? == 0 {
                     err_pipe = None;
                 }
             }
             _ = flush.tick(), if sink.is_some() => {
-                let out = unsent(&stdout, &mut out_sent, false);
-                let err = unsent(&stderr, &mut err_sent, false);
+                let (out, err) = bufs.unsent(false);
                 sink.send(out, err).await;
             }
         }
     }
-    let out = unsent(&stdout, &mut out_sent, true);
-    let err = unsent(&stderr, &mut err_sent, true);
+    let (out, err) = bufs.unsent(true);
     sink.send(out, err).await;
 
     let status = child.wait().await?;
+    let (stdout, stderr) = bufs.finish();
     Ok((status, stdout, stderr))
+}
+
+/// Raw output [`read_streaming`] read so far and how much of it went to the
+/// sink. Dropped with output unsent (the read was dropped: timeout), that
+/// rest goes to the sink's capture ([`OutputSink::capture`]), not live:
+/// otherwise a timed-out command would lose its unterminated last line and
+/// the lines read since the last flush tick.
+struct ReadBuffers<'a> {
+    sink: &'a OutputSink,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    out_sent: usize,
+    err_sent: usize,
+}
+
+impl<'a> ReadBuffers<'a> {
+    fn new(sink: &'a OutputSink) -> Self {
+        Self {
+            sink,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            out_sent: 0,
+            err_sent: 0,
+        }
+    }
+
+    /// Decoded unsent (stdout, stderr): complete lines, or all when `all`
+    fn unsent(&mut self, all: bool) -> (String, String) {
+        (
+            unsent(&self.stdout, &mut self.out_sent, all),
+            unsent(&self.stderr, &mut self.err_sent, all),
+        )
+    }
+
+    /// The full raw (stdout, stderr); nothing left for the drop to capture
+    fn finish(mut self) -> (Vec<u8>, Vec<u8>) {
+        (self.out_sent, self.err_sent) = (0, 0);
+        (
+            std::mem::take(&mut self.stdout),
+            std::mem::take(&mut self.stderr),
+        )
+    }
+}
+
+impl Drop for ReadBuffers<'_> {
+    fn drop(&mut self) {
+        let (out, err) = self.unsent(true);
+        self.sink.capture(&out, err);
+    }
 }
 
 /// Decode owned bytes, reusing the buffer when valid UTF-8 (lossy copy only
@@ -443,6 +508,62 @@ pub async fn execute_built(
     output
 }
 
+/// How a command [`run_capped`] ran ended
+enum RunEnd {
+    /// Exited on its own; `true` on success
+    Exited(bool),
+    /// Stopped at its timeout: the reason (`timed out after <d>`)
+    TimedOut(String),
+}
+
+/// A command's output, each stream capped at `max_output_lines`, and how
+/// it ended ([`run_capped`])
+struct CappedRun {
+    stdout: String,
+    stderr: String,
+    end: RunEnd,
+}
+
+/// The one execution path of checks, fixes ([`execute_command_with_executor`])
+/// and pre-commands: `command` run under `timeout` with `sink` derived for
+/// `target` ([`OutputSink::for_command`]). Docker warning lines dropped from
+/// stderr in compose mode only. Exited: its output, each stream capped
+/// ([`truncate_output`]); timed out: the output streamed until expiry (the
+/// capture, already capped, unterminated last line included).
+async fn run_capped(
+    executor: &dyn CommandExecutor,
+    command: &BuiltCommand,
+    working_dir: &Path,
+    target: &ExecTarget,
+    timeout: Option<Duration>,
+    max_output_lines: usize,
+    sink: &OutputSink,
+) -> CappedRun {
+    let sink = sink.for_command(target, timeout.map(|_| max_output_lines));
+    match execute_with_timeout(executor, command, working_dir, timeout, &sink).await {
+        Ok(out) => {
+            let stderr = if target.filters_docker_warnings() {
+                filter_docker_warnings(&out.stderr)
+            } else {
+                out.stderr
+            };
+            CappedRun {
+                stdout: truncate_output(out.stdout, max_output_lines),
+                stderr: truncate_output(stderr, max_output_lines),
+                end: RunEnd::Exited(out.success),
+            }
+        }
+        Err(reason) => {
+            let (stdout, stderr) = sink.captured();
+            CappedRun {
+                stdout,
+                stderr,
+                end: RunEnd::TimedOut(reason),
+            }
+        }
+    }
+}
+
 /// [`execute_built`] bounded by `timeout` (`None` = unbounded).
 ///
 /// Returns `Err(message)` on expiry; expiry drops the [`execute_built`]
@@ -496,14 +617,23 @@ fn truncation_marker(n: usize) -> String {
 /// dropped, a `"... N lines truncated"` marker is prepended. Returns `text`
 /// unchanged (no copy) when it's already within the cap.
 pub fn truncate_output(text: String, max_lines: usize) -> String {
-    let total = text.lines().count();
-    if total <= max_lines {
+    if text.lines().count() <= max_lines {
         return text;
     }
-    let truncated = total - max_lines;
-    let marker = truncation_marker(truncated);
-    std::iter::once(marker.as_str())
-        .chain(text.lines().skip(truncated))
+    keep_last_lines(&text, max_lines, 0)
+}
+
+/// Last `max_lines` lines of `text` joined by `\n`, after a marker line
+/// counting the lines dropped here plus `already_dropped` (none when that
+/// total is 0)
+fn keep_last_lines(text: &str, max_lines: usize, already_dropped: usize) -> String {
+    let cut = text.lines().count().saturating_sub(max_lines);
+    let dropped = already_dropped + cut;
+    let marker = (dropped > 0).then(|| truncation_marker(dropped));
+    marker
+        .as_deref()
+        .into_iter()
+        .chain(text.lines().skip(cut))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -523,6 +653,32 @@ fn with_last_line(mut text: String, line: &str) -> String {
     text
 }
 
+/// One text of (`stdout`, `stderr`), each possibly capped already (a
+/// leading [`truncate_output`] / [`append_output`] marker): stdout lines,
+/// then stderr lines, kept to the last `max_lines`, one leading marker
+/// counting every dropped line (the streams' own markers folded into it,
+/// so the count stays exact)
+fn join_streams(stdout: &str, stderr: &str, max_lines: usize) -> String {
+    let (out_dropped, stdout) = split_truncation_marker(stdout);
+    let (err_dropped, stderr) = split_truncation_marker(stderr);
+    let text = stdout
+        .lines()
+        .chain(stderr.lines())
+        .collect::<Vec<_>>()
+        .join("\n");
+    keep_last_lines(&text, max_lines, out_dropped + err_dropped)
+}
+
+/// (dropped line count, rest) of `text` whose first line may be a
+/// [`truncate_output`] / [`append_output`] marker
+fn split_truncation_marker(text: &str) -> (usize, &str) {
+    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+    match truncated_marker_count(first) {
+        Some(n) => (n, rest),
+        None => (0, text),
+    }
+}
+
 /// Line count of a [`truncate_output`] marker line (`"… N lines truncated"`)
 fn truncated_marker_count(line: &str) -> Option<usize> {
     line.strip_prefix(TRUNCATED_PREFIX)?
@@ -539,12 +695,7 @@ pub fn append_output(buf: &mut String, chunk: &str, max_lines: usize) {
         return;
     }
     buf.push_str(chunk);
-    let first = buf.lines().next().unwrap_or_default();
-    let (dropped, body_start) = match truncated_marker_count(first) {
-        Some(n) => (n, (first.len() + 1).min(buf.len())),
-        None => (0, 0),
-    };
-    let body = &buf[body_start..];
+    let (dropped, body) = split_truncation_marker(buf);
     let total = body.lines().count();
     if total <= max_lines {
         return;
@@ -1376,7 +1527,9 @@ impl CheckRunner {
     }
 
     /// Run a pre-command for a group (e.g., DB initialization)
-    /// Returns (success, output, duration_ms)
+    /// Returns (success, output, duration_ms); output is stdout then
+    /// stderr, capped at `max_output_lines` (timed out: what it printed
+    /// until expiry, the reason as the last line)
     async fn run_pre_command(&self, pre_cmd: &PreCommand) -> (bool, String, u64) {
         let start = std::time::Instant::now();
 
@@ -1390,30 +1543,26 @@ impl CheckRunner {
             _ => self.build_pre_command_cmd(pre_cmd),
         };
 
-        let output = execute_with_timeout(
+        let max_lines = self.config.max_output_lines;
+        let run = run_capped(
             self.executor.as_ref(),
             &cmd,
             &self.project_root,
+            self.target(),
             pre_cmd.timeout,
+            max_lines,
             &OutputSink::none(),
         )
         .await;
         let duration_ms = start.elapsed().as_millis() as u64;
 
-        // Timeout → failure, same as a non-zero exit (per `on_failure`)
-        let output = match output {
-            Ok(output) => output,
-            Err(message) => return (false, message, duration_ms),
-        };
-
-        let stderr = filter_docker_warnings(&output.stderr);
-        let combined = if stderr.is_empty() {
-            output.stdout
-        } else {
-            format!("{}\n{}", output.stdout, stderr)
-        };
-        let combined = truncate_output(combined, self.config.max_output_lines);
-        (output.success, combined, duration_ms)
+        let output = join_streams(&run.stdout, &run.stderr, max_lines);
+        match run.end {
+            RunEnd::Exited(success) => (success, output, duration_ms),
+            // Timeout → failure, same as a non-zero exit (per `on_failure`);
+            // the reason after the cap
+            RunEnd::TimedOut(reason) => (false, with_last_line(output, &reason), duration_ms),
+        }
     }
 
     /// Shell command for a pre-command run by the target (docker mode: one
@@ -1645,9 +1794,9 @@ async fn wait_for_slot<'a>(
 /// `service` overrides `docker.service` (compose mode only, see
 /// [`resolve_service`]). `check_env` is merged over the target's global env (check env wins).
 /// `timeout` bounds the run (`None` = unbounded); expiry yields
-/// [`CheckStatus::TimedOut`] with the output streamed until then (complete
-/// lines, see [`OutputSink`]) and the reason as the last line of
-/// `error_output`, after the cap.
+/// [`CheckStatus::TimedOut`] with the output streamed until then (see
+/// [`run_capped`]) and the reason as the last line of `error_output`, after
+/// the cap.
 /// `max_output_lines` caps stored stdout/stderr to their last N lines each
 /// (see [`truncate_output`]), bounding *retained* memory for a runaway
 /// command. Peak memory during capture is unbounded until the command exits
@@ -1672,39 +1821,30 @@ pub async fn execute_command_with_executor(
 
     let env = merged_env(target, check_env);
     let full_cmd = target.build_command(service, &env, command, project_root, executor);
-    let sink = sink.for_command(target, timeout.map(|_| max_output_lines));
-    let output = execute_with_timeout(executor, &full_cmd, project_root, timeout, &sink).await;
+    let run = run_capped(
+        executor,
+        &full_cmd,
+        project_root,
+        target,
+        timeout,
+        max_output_lines,
+        sink,
+    )
+    .await;
 
     let duration_ms = start.elapsed().as_millis() as u64;
     let finished_at = chrono::Local::now();
 
-    let (status, output, error_output) = match output {
-        Ok(out) => {
-            let status = if out.success {
-                CheckStatus::Passed
-            } else {
-                CheckStatus::Failed
-            };
-            let stderr = if target.filters_docker_warnings() {
-                filter_docker_warnings(&out.stderr)
-            } else {
-                out.stderr
-            };
-            let output = truncate_output(out.stdout, max_output_lines);
-            let error_output = truncate_output(stderr, max_output_lines);
-            (status, output, error_output)
-        }
-        // Output streamed before expiry (already capped), the reason last
-        Err(reason) => {
-            let (output, stderr) = sink.captured();
-            let error_output = with_last_line(stderr, &reason);
-            (CheckStatus::TimedOut, output, error_output)
-        }
+    let (status, error_output) = match run.end {
+        RunEnd::Exited(true) => (CheckStatus::Passed, run.stderr),
+        RunEnd::Exited(false) => (CheckStatus::Failed, run.stderr),
+        // The reason after the cap
+        RunEnd::TimedOut(reason) => (CheckStatus::TimedOut, with_last_line(run.stderr, &reason)),
     };
 
     CheckResult {
         status,
-        output,
+        output: run.stdout,
         error_output,
         duration_ms,
         started_at: Some(started_at),
@@ -1976,6 +2116,32 @@ mod tests {
         append_output(&mut buf, "1\n2\n3\n", 2);
         append_output(&mut buf, "4\n5\n", 2);
         assert_eq!(buf, "… 3 lines truncated\n4\n5\n");
+    }
+
+    /// #279: one text of a pre-command's streams: stdout lines, then stderr
+    /// lines, the last `max` kept, one marker counting every dropped line
+    /// (the streams' own markers folded in)
+    #[rstest::rstest]
+    #[case::stdout_only("1\n2\n3\n4\n5\n", "", 3, "… 2 lines truncated\n3\n4\n5")]
+    #[case::both_streams("1\n2\n3\n", "4\n5\n6\n", 4, "… 2 lines truncated\n3\n4\n5\n6")]
+    #[case::each_stream_capped(
+        "… 3 lines truncated\n4\n5\n",
+        "… 3 lines truncated\n9\n10\n",
+        2,
+        "… 8 lines truncated\n9\n10"
+    )]
+    #[case::capped_within_max("… 3 lines truncated\n4\n5", "e", 5, "… 3 lines truncated\n4\n5\ne")]
+    #[case::zero_cap("… 2 lines truncated\n", "", 0, "… 2 lines truncated")]
+    #[case::no_blank_line("out\n", "err\n", 10, "out\nerr")]
+    #[case::unterminated("progress", "", 10, "progress")]
+    #[case::empty("", "", 10, "")]
+    fn test_join_streams(
+        #[case] stdout: &str,
+        #[case] stderr: &str,
+        #[case] max: usize,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(join_streams(stdout, stderr, max), expected);
     }
 
     #[test]

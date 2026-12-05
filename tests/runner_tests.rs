@@ -849,6 +849,48 @@ mod check_runner_tests {
         );
     }
 
+    /// Compose mode: `docker compose`'s warning lines are dropped from a
+    /// pre-command's output (local keeps them:
+    /// `local_pre_command_keeps_docker_warning_lines`)
+    #[tokio::test]
+    async fn compose_pre_command_drops_docker_warning_lines() {
+        let mut mock = MockCommandExecutor::new();
+        mock.expect_running_container()
+            .returning(|_, _, _| Some(common::RUNNING_ID.into()));
+        mock.expect_execute().returning(|_, _, _| CommandOutput {
+            success: false,
+            stdout: "out\n".to_string(),
+            stderr: "WARN[0000] variable is not set. Defaulting to a blank string\nreal\n"
+                .to_string(),
+        });
+        let config = ConfigBuilder::new()
+            .with_pre_command("lint", "warmup", "echo warmup")
+            .with_check(
+                "lint",
+                "clippy",
+                common::configs::CheckBuilder::new("Clippy", "true").build(),
+            )
+            .build();
+        let runner = CheckRunner::with_executor(config, Path::new("/tmp"), Arc::new(mock));
+        let (tx, rx) = tokio::sync::mpsc::channel(100);
+        let checks = vec![make_widget_check("clippy", "lint", "Clippy", false)];
+
+        let events = run_collecting(runner.run_checks(checks, tx), rx).await;
+
+        let output = events
+            .iter()
+            .find_map(|e| match e {
+                RunnerEvent::PreCommandFinished { output, .. } => Some(output.as_str()),
+                _ => None,
+            })
+            .expect("PreCommandFinished");
+        assert!(!output.contains("variable is not set"), "{output:?}");
+        assert!(
+            output.starts_with("out\n") && output.ends_with("real"),
+            "{output:?}"
+        );
+    }
+
     #[tokio::test]
     async fn local_mode_pre_command_runs_on_host_shell() {
         let mut mock = MockCommandExecutor::new();
@@ -1730,6 +1772,144 @@ mod timeout_tests {
         assert!(!events
             .iter()
             .any(|e| matches!(e, RunnerEvent::CheckStarted { .. })));
+    }
+
+    /// Outcome and output of local-mode pre-command `command` (`timeout`,
+    /// `max_output_lines` = `max_lines`) as its `PreCommandFinished` reports
+    async fn pre_command_finished(
+        command: &str,
+        timeout: Option<Duration>,
+        max_lines: usize,
+    ) -> (PreCommandOutcome, String) {
+        let mut config = ConfigBuilder::new()
+            .with_pre_command("lint", "setup", command)
+            .with_check("lint", "ok", CheckBuilder::new("Ok", "true").build())
+            .build();
+        config.checks["lint"].pre_commands[0].timeout = timeout;
+        config.max_output_lines = max_lines;
+        config.runner = local_sh();
+        let runner =
+            CheckRunner::with_executor(config, Path::new("/tmp"), Arc::new(RealCommandExecutor));
+        let (tx, rx) = tokio::sync::mpsc::channel(100);
+        let checks = vec![common::make_widget_check("ok", "lint", "Ok", false)];
+
+        let events = common::run_collecting(runner.run_checks(checks, tx), rx).await;
+
+        events
+            .into_iter()
+            .find_map(|e| match e {
+                RunnerEvent::PreCommandFinished {
+                    outcome, output, ..
+                } => Some((outcome, output)),
+                _ => None,
+            })
+            .expect("PreCommandFinished")
+    }
+
+    /// Timeout well past the 100 ms flush tick, below a second
+    const SHORT: Duration = Duration::from_millis(500);
+
+    /// #279: a timed-out pre-command keeps what it printed before expiry,
+    /// stdout then stderr, the reason as the last line
+    #[tokio::test]
+    async fn timed_out_pre_command_keeps_output_streamed_before_expiry() {
+        let command = "echo pre-out; echo pre-err >&2; sleep 30";
+
+        let (outcome, output) = pre_command_finished(command, Some(SHORT), 100).await;
+
+        assert_eq!(outcome, PreCommandOutcome::Failed { aborts: true });
+        assert_eq!(output, "pre-out\npre-err\ntimed out after 0s");
+    }
+
+    /// #279: an unterminated last line (never flushed by a tick) is kept too
+    #[tokio::test]
+    async fn timed_out_pre_command_keeps_unterminated_last_line() {
+        let command = "printf waiting-for-db; sleep 30";
+
+        let (_, output) = pre_command_finished(command, Some(SHORT), 100).await;
+
+        assert_eq!(output, "waiting-for-db\ntimed out after 0s");
+    }
+
+    /// #279: same for a check, its unterminated stdout line kept, the reason
+    /// on stderr
+    #[tokio::test]
+    async fn timed_out_check_keeps_unterminated_last_line() {
+        let mut check = common::make_exec_check("hang", "printf progress...; sleep 30", None);
+        check.definition.timeout = Some(SHORT);
+        let result = run_single_check_with_executor(
+            &check,
+            Path::new("/tmp"),
+            &local_sh(),
+            &RealCommandExecutor,
+            DEFAULT_MAX_OUTPUT_LINES,
+        )
+        .await;
+
+        assert_eq!(result.status, CheckStatus::TimedOut);
+        assert_eq!(result.output, "progress...");
+        assert_eq!(result.error_output, "timed out after 0s");
+    }
+
+    /// #279 + #127: `max_output_lines` reaches a timed-out pre-command's
+    /// capture and join (the cases: `join_streams` unit tests)
+    #[tokio::test]
+    async fn timed_out_pre_command_output_is_capped() {
+        let command = "seq 1 5; seq 6 10 >&2; sleep 30";
+
+        let (_, output) = pre_command_finished(command, Some(SHORT), 2).await;
+
+        assert_eq!(output, "… 8 lines truncated\n9\n10\ntimed out after 0s");
+    }
+
+    /// Empty state: nothing printed, the reason alone (also under a 0 cap)
+    #[rstest::rstest]
+    #[case::default_cap(100)]
+    #[case::zero_cap(0)]
+    #[tokio::test]
+    async fn silent_timed_out_pre_command_reports_only_the_reason(#[case] max_lines: usize) {
+        let (_, output) =
+            pre_command_finished("sleep 30", Some(Duration::from_millis(100)), max_lines).await;
+
+        assert_eq!(output, "timed out after 0s");
+    }
+
+    /// #279: an exited pre-command's output is its stdout lines, then its
+    /// stderr lines, no blank line between them (timeout or not)
+    #[rstest::rstest]
+    #[case::no_timeout(None)]
+    #[case::within_timeout(Some(Duration::from_secs(30)))]
+    #[tokio::test]
+    async fn exited_pre_command_joins_streams_without_blank_line(
+        #[case] timeout: Option<Duration>,
+    ) {
+        let command = "echo out; echo err >&2; exit 1";
+
+        let (outcome, output) = pre_command_finished(command, timeout, 100).await;
+
+        assert_eq!(outcome, PreCommandOutcome::Failed { aborts: true });
+        assert_eq!(output, "out\nerr");
+    }
+
+    /// #279: only compose mode's `docker compose` prints Docker warning
+    /// lines; a local pre-command's line like one is its own output, kept
+    /// whether it exits or times out (compose:
+    /// `compose_pre_command_drops_docker_warning_lines`)
+    #[rstest::rstest]
+    #[case::exited("exit 1", None, "real")]
+    #[case::timed_out("sleep 30", Some(SHORT), "real\ntimed out after 0s")]
+    #[tokio::test]
+    async fn local_pre_command_keeps_docker_warning_lines(
+        #[case] end: &str,
+        #[case] timeout: Option<Duration>,
+        #[case] rest: &str,
+    ) {
+        let warning = "WARN: FOO variable is not set. Defaulting to a blank string.";
+        let command = format!("echo '{warning}' >&2; echo real >&2; {end}");
+
+        let (_, output) = pre_command_finished(&command, timeout, 100).await;
+
+        assert_eq!(output, format!("{warning}\n{rest}"));
     }
 }
 
