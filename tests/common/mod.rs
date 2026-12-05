@@ -185,6 +185,39 @@ pub fn stderr(out: &std::process::Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
+/// NUL-terminated strings of `bytes` (an `env -0` dump, a printed argv)
+#[allow(dead_code)]
+pub fn split_nul(bytes: Vec<u8>) -> Vec<String> {
+    let text = String::from_utf8(bytes).unwrap();
+    text.split_terminator('\0').map(str::to_owned).collect()
+}
+
+/// Arguments `docker` gets when `sh` runs `command` in `dir`: `docker` is a
+/// shell function printing them NUL-terminated (no real docker)
+#[allow(dead_code)]
+pub fn docker_argv(command: &str, dir: &std::path::Path) -> Vec<String> {
+    let script = format!("docker() {{ printf '%s\\0' \"$@\"; }}\n{command}");
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{command}: {}", stderr(&out));
+    split_nul(out.stdout)
+}
+
+/// Assert no injected `touch` created a `pwned-*` file in `dir`
+#[allow(dead_code)]
+pub fn assert_nothing_ran(dir: &std::path::Path) {
+    let pwned: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("pwned"))
+        .collect();
+    assert!(pwned.is_empty(), "injected commands ran: {pwned:?}");
+}
+
 /// Run the ci-tui binary in `dir` with [`OUTER_GIT_ENV`] cleared and git
 /// discovery capped at `dir`, so a run never resolves to an enclosing repo
 /// (e.g. local mode's repo root when the tempdir sits in a work tree).

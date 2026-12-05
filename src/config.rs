@@ -804,14 +804,10 @@ pub struct ImageConfig {
 }
 
 impl ImageConfig {
-    /// Get volume mount arguments for docker run
-    /// Returns "-v {volume_mount}" if volume_mount is set, None otherwise
-    /// Expands environment variables in format ${VAR_NAME}
-    pub fn volume_args(&self) -> Option<String> {
-        self.volume_mount.as_ref().map(|mount| {
-            let expanded = expand_env_vars(mount);
-            format!("-v {}", expanded)
-        })
+    /// `volume_mount` as `docker run -v` gets it (one argument): `${VAR}`s
+    /// expanded ([`expand_env_vars`]), nothing else; None if unset
+    pub fn expanded_mount(&self) -> Option<String> {
+        self.volume_mount.as_deref().map(expand_env_vars)
     }
 
     /// `docker run --user` value: `user`, "host" resolved to this process's
@@ -836,6 +832,21 @@ impl ImageConfig {
     pub fn blank_mount_vars(&self) -> Vec<BlankVar> {
         let mount = self.volume_mount.as_deref().unwrap_or_default();
         unique_vars(mount.split(':').flat_map(emptying_vars))
+    }
+
+    /// `${VAR}`s of `volume_mount` set to a value that is not valid UTF-8,
+    /// each once, in order of first use: commands are text, so
+    /// [`Self::expanded_mount`] would mount a different (lossy) path.
+    pub fn non_utf8_mount_vars(&self) -> Vec<String> {
+        let mount = self.volume_mount.as_deref().unwrap_or_default();
+        let mut names: Vec<String> = env_var_re()
+            .captures_iter(mount)
+            .map(|cap| cap[1].to_string())
+            .filter(|name| std::env::var_os(name).is_some_and(|v| v.to_str().is_none()))
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        names.retain(|name| seen.insert(name.clone()));
+        names
     }
 }
 
@@ -879,9 +890,9 @@ impl BlankVar {
 /// Default compose service (`docker.service` unset)
 const DEFAULT_SERVICE: &str = "app";
 
-/// `${NAME}` references [`expand_env_vars`] expands. Names only: shell
-/// parameter expansion (`${VAR:-default}`) is left to the shell running the
-/// command.
+/// `${NAME}` references [`expand_env_vars`] expands. Names only: other shell
+/// syntax (`${VAR:-default}`, `$VAR`) stays literal, as the value reaches
+/// `docker run` quoted (#313).
 fn env_var_re() -> &'static Regex {
     static ENV_VAR_RE: OnceLock<Regex> = OnceLock::new();
     ENV_VAR_RE.get_or_init(|| Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}").expect("static regex"))
@@ -889,8 +900,7 @@ fn env_var_re() -> &'static Regex {
 
 /// The unset / empty `${NAME}`s of `section` (in order, repeats kept) when
 /// they leave it empty: no other text and no set var. Else none. An unset
-/// one [`expand_env_vars`] keeps as text, which the shell running the command
-/// expands to nothing, so it counts as blank too.
+/// one [`expand_env_vars`] expands to nothing, so it counts as blank too.
 fn emptying_vars(section: &str) -> Vec<BlankVar> {
     let mut blank = Vec::new();
     // Each `${NAME}` classified once: blank → recorded and removed, set → kept
@@ -909,19 +919,19 @@ fn emptying_vars(section: &str) -> Vec<BlankVar> {
     }
 }
 
-/// Expand environment variables in format ${VAR_NAME}
+/// `input` with each `${NAME}` replaced by its env value in one pass (a
+/// value holding `${OTHER}` stays as is). Unset → empty, what the host
+/// shell made of it before the value was quoted (#313); a non-UTF-8 value
+/// is converted lossily (commands are strings; preflight rejects one in
+/// `volume_mount` first, [`ImageConfig::non_utf8_mount_vars`]).
 fn expand_env_vars(input: &str) -> String {
-    let re = env_var_re();
-
-    let mut result = input.to_string();
-    for cap in re.captures_iter(input) {
-        let var_name = &cap[1];
-        if let Ok(value) = std::env::var(var_name) {
-            result = result.replace(&cap[0], &value);
-        }
-    }
-
-    result
+    env_var_re()
+        .replace_all(input, |cap: &regex::Captures| {
+            std::env::var_os(&cap[1])
+                .map(|value| value.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        })
+        .into_owned()
 }
 
 /// Git configuration for change detection.
@@ -2522,9 +2532,9 @@ checks: {}
             assert!(err.contains("unknown field `exec`"), "{err}");
         }
 
-        // Edge case: Tests Docker volume mount configuration - requires raw YAML to verify volume_mount field parsing and formatting
+        // Edge case: Tests Docker volume mount configuration - requires raw YAML to verify volume_mount field parsing
         #[test]
-        fn test_volume_args() {
+        fn test_expanded_mount() {
             let yaml = r#"
 version: 2
 docker:
@@ -2538,10 +2548,7 @@ file_patterns: {}
 checks: {}
 "#;
             let config: CiConfig = serde_yaml::from_str(yaml).unwrap();
-            assert_eq!(
-                image(&config).volume_args(),
-                Some("-v .:/build".to_string())
-            );
+            assert_eq!(image(&config).expanded_mount().as_deref(), Some(".:/build"));
         }
 
         // Edge case: Tests default working directory when work_dir not specified - requires raw YAML to verify /app default
@@ -2624,9 +2631,9 @@ checks: {}
             assert_eq!(config.docker().unwrap().shell, "/bin/sh");
         }
 
-        // volume_args() returns None when no volume_mount is configured
+        // expanded_mount() returns None when no volume_mount is configured
         #[test]
-        fn test_volume_args_returns_none_without_mount() {
+        fn test_expanded_mount_none_without_mount() {
             let yaml = r#"
 version: 2
 docker:
@@ -2639,12 +2646,12 @@ file_patterns: {}
 checks: {}
 "#;
             let config: CiConfig = serde_yaml::from_str(yaml).unwrap();
-            assert_eq!(image(&config).volume_args(), None);
+            assert_eq!(image(&config).expanded_mount(), None);
         }
 
-        // volume_args() expands env vars when present
+        // expanded_mount() expands env vars when present
         #[test]
-        fn test_volume_args_expands_env_vars() {
+        fn test_expanded_mount_expands_env_vars() {
             std::env::set_var("CI_TUI_TEST_VOL", "/tmp/ci-tui-vol");
             let yaml = r#"
 version: 2
@@ -2660,8 +2667,8 @@ checks: {}
 "#;
             let config: CiConfig = serde_yaml::from_str(yaml).unwrap();
             assert_eq!(
-                image(&config).volume_args(),
-                Some("-v /tmp/ci-tui-vol:/build".to_string())
+                image(&config).expanded_mount().as_deref(),
+                Some("/tmp/ci-tui-vol:/build")
             );
             std::env::remove_var("CI_TUI_TEST_VOL");
         }
@@ -2735,8 +2742,8 @@ checks: {}
             }
         }
 
-        // Shell defaults (`${VAR:-x}`) are not our expansion: the shell
-        // running `docker run` handles them
+        // Shell defaults (`${VAR:-x}`) are not our expansion: no blank var,
+        // the text reaches `docker run` verbatim (quoted, #313)
         #[test]
         fn test_blank_mount_vars_ignores_shell_parameter_expansion() {
             std::env::remove_var("CI_TUI_TEST_BLANK_DEFAULT");
@@ -2744,8 +2751,8 @@ checks: {}
 
             assert_eq!(mount.blank_mount_vars(), []);
             assert_eq!(
-                mount.volume_args().as_deref(),
-                Some("-v ${CI_TUI_TEST_BLANK_DEFAULT:-.}:/app")
+                mount.expanded_mount().as_deref(),
+                Some("${CI_TUI_TEST_BLANK_DEFAULT:-.}:/app")
             );
         }
     }
@@ -3458,11 +3465,21 @@ checks:
             std::env::remove_var("CI_TUI_TEST_EXPAND_A");
         }
 
+        // The value reaches `docker run` quoted: an unset var expands to
+        // nothing, as the shell did before (#313)
         #[test]
-        fn missing_variable_is_left_as_literal() {
+        fn missing_variable_expands_to_nothing() {
             std::env::remove_var("CI_TUI_TEST_EXPAND_MISSING_XYZ");
             let result = expand_env_vars("a-${CI_TUI_TEST_EXPAND_MISSING_XYZ}-b");
-            assert_eq!(result, "a-${CI_TUI_TEST_EXPAND_MISSING_XYZ}-b");
+            assert_eq!(result, "a--b");
+        }
+
+        #[test]
+        fn value_holding_a_reference_is_not_expanded_again() {
+            std::env::set_var("CI_TUI_TEST_EXPAND_OUTER", "${CI_TUI_TEST_EXPAND_INNER}");
+            std::env::set_var("CI_TUI_TEST_EXPAND_INNER", "inner");
+            let result = expand_env_vars("${CI_TUI_TEST_EXPAND_OUTER}-${CI_TUI_TEST_EXPAND_INNER}");
+            assert_eq!(result, "${CI_TUI_TEST_EXPAND_INNER}-inner");
         }
 
         #[test]
