@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.2.1](https://github.com/michalschroeder/ci-tui/compare/v1.2.0...v1.2.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* apply env (own and global) to host pre-commands ([#378](https://github.com/michalschroeder/ci-tui/issues/378)) ([3a57266](https://github.com/michalschroeder/ci-tui/commit/3a5726638b51f3b9fc7ee9d5544fc6449a513940))
+* exit 130 when the TUI quits before the run settled ([#382](https://github.com/michalschroeder/ci-tui/issues/382)) ([688dacc](https://github.com/michalschroeder/ci-tui/commit/688dacc50264769f2d418168c83e0fa4b59319aa))
+* exit cleanly on closed stdout or full disk in console modes ([#377](https://github.com/michalschroeder/ci-tui/issues/377)) ([fc19d68](https://github.com/michalschroeder/ci-tui/commit/fc19d68bf26c598bc94659a2ed636b9564513db6))
+* hash the config text as written for the result cache ([#372](https://github.com/michalschroeder/ci-tui/issues/372)) ([bcc9b03](https://github.com/michalschroeder/ci-tui/commit/bcc9b0382dff6bf1a34dd3c7f14359cc30a3df12))
+* keep partial output of timed-out pre-commands and unterminated last lines ([#381](https://github.com/michalschroeder/ci-tui/issues/381)) ([71002a6](https://github.com/michalschroeder/ci-tui/commit/71002a698564a92a40d000559e98b162f6b168f1))
+* pass env keys that are not shell identifiers to commands ([#373](https://github.com/michalschroeder/ci-tui/issues/373)) ([e75ec54](https://github.com/michalschroeder/ci-tui/commit/e75ec5444bb72d4faf98a4cf88aa40edf06eb639))
+* reject non-string YAML scalars in string config fields ([#375](https://github.com/michalschroeder/ci-tui/issues/375)) ([1e10986](https://github.com/michalschroeder/ci-tui/commit/1e10986889af77aff49825155c3dd363bbf58c5a))
+* say why --fix ran no fix command instead of blaming the config ([#376](https://github.com/michalschroeder/ci-tui/issues/376)) ([1cc8e0f](https://github.com/michalschroeder/ci-tui/commit/1cc8e0f39cdc19fbcb1a465d9198846bc3f8e4cf))
+* shell-quote volume_mount, work_dir and image in plain-image docker run ([#380](https://github.com/michalschroeder/ci-tui/issues/380)) ([f868d17](https://github.com/michalschroeder/ci-tui/commit/f868d17b64f4567f8e30e6370e17fed130ca6e8a))
+* show both streams of a failed fix and run --fix with the check's env and timeout ([#379](https://github.com/michalschroeder/ci-tui/issues/379)) ([7ba985d](https://github.com/michalschroeder/ci-tui/commit/7ba985dd77461fdf1a71b8affdd1b5a94258692e))
+
 ## [1.2.0](https://github.com/michalschroeder/ci-tui/compare/v1.1.0...v1.2.0) (2026-11-29)
 
 
