@@ -142,12 +142,17 @@ async fn timed_out_pre_command_follows_its_on_failure() {
 /// Issue #244 repro: local-mode group `main` whose pre-command `setup`
 /// prints `db down` and fails (`extra` appended to its entry), check `ok`
 fn repro(extra: &str, check_extra: &str) -> String {
+    setup_config("echo db down; false", extra, check_extra)
+}
+
+/// [`repro`] with `setup` running `command`
+fn setup_config(command: &str, extra: &str, check_extra: &str) -> String {
     format!(
         "{YAML_HEAD}runner: local
 checks:
   main:
     pre_commands:
-      - {{ name: setup, command: 'echo db down; false'{extra} }}
+      - {{ name: setup, command: '{command}'{extra} }}
     checks:
       ok: {{ name: OK, command: 'true'{check_extra} }}
 "
@@ -183,6 +188,29 @@ fn ignored_pre_command_failure_is_a_warning_and_exits_0() {
         "{text}"
     );
     assert!(text.contains("All 1 checks passed"), "{text}");
+}
+
+/// #279: `setup` prints to both streams, then hangs past its 1s timeout:
+/// what it printed is shown under its line, then the reason
+#[rstest::rstest]
+#[case::failed("", exit::CHECKS_FAILED, "✗ pre-command setup failed")]
+#[case::ignored(
+    ", on_failure: continue",
+    exit::SUCCESS,
+    "⚠ pre-command setup failed (ignored: on_failure: continue)"
+)]
+fn timed_out_pre_command_prints_its_partial_output(
+    #[case] policy: &str,
+    #[case] code: i32,
+    #[case] line: &str,
+) {
+    let command = "echo db out; echo db err >&2; sleep 30";
+    let config = setup_config(command, &format!(", timeout: 1s{policy}"), "");
+    let (_tmp, out) = run_config(&config, &["--simple", "--no-color", "-f", "a.txt"]);
+
+    assert_code(&out, code);
+    let expected = format!("  {line}\n    db out\n    db err\n    timed out after 1s\n");
+    assert!(stdout(&out).contains(&expected), "{}", stdout(&out));
 }
 
 #[test]

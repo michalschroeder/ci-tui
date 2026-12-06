@@ -715,7 +715,7 @@ checks:
 
 **`timeout`** (optional)
 - Same format and fallback as the check `timeout`
-- Expiry counts as a pre-command failure (handled per `on_failure`); output says "timed out after ..."
+- Expiry counts as a pre-command failure (handled per `on_failure`); it is cleaned up like a timed-out check (same `docker exec` limitation: it may keep running inside the container). What it printed until then is kept (stdout lines, then stderr lines, an unfinished last line too, capped by `max_output_lines`), with `timed out after <d>` as its last line
 
 **`on_failure`** (default: `abort`)
 - What a failure (non-zero exit or timeout) of this pre-command does:
