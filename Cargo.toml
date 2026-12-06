@@ -67,6 +67,12 @@ strip = true
 codegen-units = 1
 panic = "abort"
 
+# TUI SIGINT handler with `siginfo` (`ui::interrupt`): both already in
+# Cargo.lock via tokio, no new crate to build
+[target.'cfg(unix)'.dependencies]
+signal-hook-registry = "1.4"
+libc = "0.2"
+
 [dev-dependencies]
 # Test framework extensions
 mockall = "0.15"              # Trait-based mocking with #[automock]

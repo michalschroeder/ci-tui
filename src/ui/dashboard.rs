@@ -407,7 +407,7 @@ fn help_lines(two_cols: bool, width: usize) -> Vec<Line<'static>> {
     lines
 }
 
-/// Centered popup listing all key bindings (`?` to toggle, `Esc` to close).
+/// Centered popup listing all key bindings (`?` to toggle, `q` / `Esc` to close).
 /// At 60x14 and up it shows both columns (at 60x13 without the headings),
 /// the close hint in the bottom border beside the version; on a smaller frame (zoomed output) it stacks one column
 /// when narrower than two, uses a title hint, and scrolls (`App::view.help_scroll`,
@@ -446,10 +446,10 @@ fn render_help_overlay(app: &mut App, frame: &mut Frame) {
     block = if full {
         block
             .title(" Help ")
-            .title_bottom(Line::from(" Esc to close "))
+            .title_bottom(Line::from(" q/Esc close "))
             .title_bottom(Line::from(format!(" v{VERSION_INFO} ")).right_aligned())
     } else {
-        block.title(" ? / Esc close ")
+        block.title(" q / Esc close ")
     };
     let paragraph = Paragraph::new(lines)
         .block(block)
@@ -2928,7 +2928,7 @@ mod tests {
         app.toggle_zoom();
         app.toggle_help();
         let screen = draw_screen(&mut app, MIN_WIDTH, 15);
-        assert!(screen.contains("Esc to close"), "{screen}");
+        assert!(screen.contains("q/Esc close"), "{screen}");
         assert!(screen.contains("zoom output"), "{screen}");
     }
 
@@ -3005,7 +3005,7 @@ mod tests {
             "$PAGER/$EDITOR",
             "save log file",
             "quit",
-            "Esc to close",
+            "q/Esc close",
         ] {
             assert!(screen.contains(text), "missing {text:?}:\n{screen}");
         }
