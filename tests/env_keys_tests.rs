@@ -15,7 +15,10 @@ use std::path::Path;
 
 mod common;
 use common::configs::{local_yaml, YAML_HEAD};
-use common::{assert_code, project, run_config, simple_run, stderr, test_image_config, write};
+use common::{
+    assert_code, assert_nothing_ran, docker_argv, project, run_config, simple_run, split_nul,
+    stderr, test_image_config, write,
+};
 
 /// YAML flow mapping of `entries`, keys and values JSON-quoted (valid YAML
 /// double-quoted scalars, any character escaped)
@@ -33,12 +36,6 @@ fn level(p: &str, value: &str) -> Vec<(String, String)> {
     [format!("{p}.B"), format!("{p}-B"), format!("1{p}")]
         .map(|k| (k, value.to_string()))
         .to_vec()
-}
-
-/// NUL-terminated strings of `bytes` (an `env -0` dump, a printed argv)
-fn split_nul(bytes: Vec<u8>) -> Vec<String> {
-    let text = String::from_utf8(bytes).unwrap();
-    text.split_terminator('\0').map(str::to_owned).collect()
 }
 
 /// Entries (`K=V`) of an `env -0` dump at `path`
@@ -60,16 +57,6 @@ const INJECT_KEY: &str = "K '\"$(touch pwned-k1)`touch pwned-k2`;touch pwned-k3 
 
 /// Value with the same shell syntax ([`INJECT_KEY`]) plus `$HOME`
 const INJECT_VALUE: &str = "v '\"$(touch pwned-v1)`touch pwned-v2`;touch pwned-v3\nline2 $HOME";
-
-/// Assert no injected `touch` created a `pwned-*` file in `dir`
-fn assert_nothing_ran(dir: &Path) {
-    let pwned: Vec<_> = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with("pwned"))
-        .collect();
-    assert!(pwned.is_empty(), "injected commands ran: {pwned:?}");
-}
 
 mod local_mode {
     use super::*;
@@ -165,20 +152,6 @@ mod local_mode {
 mod docker_commands {
     use super::*;
     use pretty_assertions::assert_eq;
-
-    /// Arguments `docker` gets when `sh` runs `command` in `dir`: `docker`
-    /// is a shell function printing them NUL-terminated (no real docker)
-    fn docker_argv(command: &str, dir: &Path) -> Vec<String> {
-        let script = format!("docker() {{ printf '%s\\0' \"$@\"; }}\n{command}");
-        let out = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(script)
-            .current_dir(dir)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{command}: {}", stderr(&out));
-        split_nul(out.stdout)
-    }
 
     /// Sorted arguments following each `-e` of `argv`
     fn env_args(argv: &[String]) -> Vec<String> {

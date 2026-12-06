@@ -194,6 +194,19 @@ mod build_docker_run_command_tests {
     }
 
     #[test]
+    fn plain_values_stay_unquoted() {
+        // guard: quoting leaves safe characters alone (#313)
+        let mut config = super::common::test_image_config("alpine:3");
+        config.volume_mount = Some(".:/build".to_string());
+        let cmd = build_docker_run_command(&config, "bash", &HashMap::new(), "true", "n");
+
+        assert_eq!(
+            cmd,
+            "docker run --rm --name n -v .:/build -w /app -- alpine:3 bash -c 'true'"
+        );
+    }
+
+    #[test]
     fn rm_flag_always_present() {
         let config = super::common::test_image_config("test-image:latest");
         let env = HashMap::new();

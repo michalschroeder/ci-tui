@@ -614,8 +614,11 @@ fn process_token() -> &'static str {
 }
 
 /// `docker run` of `image.image` (plain-image mode): `docker run --rm --name
-/// <name> [-v mount] [--user <user>] [-e 'K=V' ...] -w <work_dir> <image>
-/// <shell> -c '<cmd>'`.
+/// <name> [-v mount] [--user <user>] [-e 'K=V' ...] -w <work_dir> --
+/// <image> <shell> -c '<cmd>'`. Mount (expanded), work_dir and image are
+/// quoted: one argument each, never evaluated by the shell running the line
+/// (#313); `--` ends docker's options, so an image like `--help` is an
+/// image reference, not an option (docker would exit 0 running nothing).
 /// `name` lets cancel/timeout `docker kill` the container.
 pub fn build_docker_run_command(
     image: &ImageConfig,
@@ -625,11 +628,11 @@ pub fn build_docker_run_command(
     name: &str,
 ) -> String {
     let mut parts = vec![format!("docker run --rm --name {name}")];
-    parts.extend(image.volume_args());
+    parts.extend(image.expanded_mount().map(|m| format!("-v {}", quote(&m))));
     parts.extend(image.run_user().map(|u| format!("--user {}", quote(&u))));
     parts.extend(env_assignments(env).map(|a| format!("-e {a}")));
-    parts.push(format!("-w {}", image.working_dir()));
-    parts.push(image.image.clone());
+    parts.push(format!("-w {}", quote(image.working_dir())));
+    parts.push(format!("-- {}", quote(&image.image)));
     parts.push(format!("{shell} -c {}", single_quote(command)));
     parts.join(" ")
 }
@@ -2063,7 +2066,7 @@ mod tests {
         );
         assert_eq!(
             cmd,
-            "docker run --rm --name ci-tui-test-1 -e 'APP_ENV=ci' -w /app img bash -c 'ls'"
+            "docker run --rm --name ci-tui-test-1 -e 'APP_ENV=ci' -w /app -- img bash -c 'ls'"
         );
     }
 
@@ -2193,7 +2196,7 @@ mod tests {
         let name = cmd.container.clone().expect("docker run is named");
         assert_eq!(
             cmd.command,
-            format!("docker run --rm --name {name} -w /app test-img bash -c 'ls'")
+            format!("docker run --rm --name {name} -w /app -- test-img bash -c 'ls'")
         );
     }
 
