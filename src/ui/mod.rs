@@ -1255,7 +1255,7 @@ fn handle_fix_all(app: &mut App, tasks: &mut Tasks) -> Action {
 fn handle_help_key_event(app: &mut App, key: KeyEvent) -> Action {
     match key.code {
         KeyCode::Char('?') => app.toggle_help(),
-        KeyCode::Esc => app.close_help(),
+        KeyCode::Esc | KeyCode::Char('q') => app.close_help(),
         KeyCode::Down | KeyCode::Char('j') => app.scroll_help(1),
         KeyCode::Up | KeyCode::Char('k') => app.scroll_help(-1),
         KeyCode::PageDown => app.scroll_help(PAGE_SCROLL_LINES as isize),
@@ -1325,6 +1325,10 @@ fn handle_nav_key_event(app: &mut App, key: KeyEvent) -> bool {
 
 /// Handle a key event and return the action for the main loop
 fn handle_key_event(app: &mut App, key: KeyEvent, tasks: &mut Tasks) -> Action {
+    // Ctrl-C quits from anywhere: help overlay and search prompt included
+    if (key.code, key.modifiers) == (KeyCode::Char('c'), KeyModifiers::CONTROL) {
+        return Action::Quit;
+    }
     if app.view.help_visible {
         return handle_help_key_event(app, key);
     }
@@ -1335,7 +1339,7 @@ fn handle_key_event(app: &mut App, key: KeyEvent, tasks: &mut Tasks) -> Action {
         return Action::Continue;
     }
     match (key.code, key.modifiers) {
-        (KeyCode::Char('q'), _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => Action::Quit,
+        (KeyCode::Char('q'), _) => Action::Quit,
         (KeyCode::Char('?'), _) => {
             app.toggle_help();
             Action::Continue
@@ -1806,7 +1810,8 @@ pub async fn run(
                 _ => Message::Resize,
             },
 
-            // `kill -INT`: quit like `q` (Ctrl-C in a viewer is the viewer's)
+            // `kill -INT`: quit like `q` (one sent while a viewer runs waits
+            // here; the terminal's Ctrl-C there is the viewer's, ignored)
             () = interrupts.recv(), if interrupts.armed() && viewer_task.is_none() => {
                 Message::Interrupt
             }
@@ -1819,7 +1824,6 @@ pub async fn run(
                 let (viewer, _) = viewer_task.take().expect("guarded");
                 finish_viewer(&mut terminal, &mut app, viewer, outcome)?;
                 (keyboard, input_rx) = KeyboardThread::start();
-                interrupts.viewer_closed();
                 Message::Resize
             }
 
@@ -2418,6 +2422,57 @@ checks:
         );
     }
 
+    /// `app` with the help overlay open, or a search typing / confirmed
+    fn key_mode(app: &mut App, mode: &str) {
+        match mode {
+            "help" => app.toggle_help(),
+            "search_typing" => app.open_search(),
+            "search_confirmed" => {
+                app.open_search();
+                app.view.search.as_mut().unwrap().typing = false;
+            }
+            _ => unreachable!("{mode}"),
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::help("help")]
+    #[case::search_typing("search_typing")]
+    #[case::search_confirmed("search_confirmed")]
+    fn test_ctrl_c_quits_from_anywhere(#[case] mode: &str) {
+        let config = test_config();
+        let mut app = make_test_app(&config);
+        key_mode(&mut app, mode);
+        let (mut tasks, _rx) = make_test_tasks(&config);
+        let key = press(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let action = handle_key_event(&mut app, key, &mut tasks);
+        assert!(matches!(action, Action::Quit), "Ctrl-C did not quit");
+    }
+
+    #[test]
+    fn test_q_closes_help_instead_of_quitting() {
+        let config = test_config();
+        let mut app = make_test_app(&config);
+        key_mode(&mut app, "help");
+        let (mut tasks, _rx) = make_test_tasks(&config);
+        let key = press(KeyCode::Char('q'), KeyModifiers::NONE);
+        let action = handle_key_event(&mut app, key, &mut tasks);
+        assert!(matches!(action, Action::Continue), "q quit with help open");
+        assert!(!app.view.help_visible, "q did not close the help");
+    }
+
+    #[test]
+    fn test_q_while_typing_a_search_is_text() {
+        let config = test_config();
+        let mut app = make_test_app(&config);
+        key_mode(&mut app, "search_typing");
+        let (mut tasks, _rx) = make_test_tasks(&config);
+        let key = press(KeyCode::Char('q'), KeyModifiers::NONE);
+        let action = handle_key_event(&mut app, key, &mut tasks);
+        assert!(matches!(action, Action::Continue));
+        assert_eq!(app.view.search.as_ref().unwrap().query, "q");
+    }
+
     #[tokio::test]
     async fn test_quit_key_works_while_status_message_shown() {
         let config = test_config();
@@ -2766,7 +2821,7 @@ checks:
         help_screen(&mut app, 20, 5);
         assert!(app.view.help_scroll > 0);
 
-        for code in [KeyCode::Char('q'), KeyCode::Char('z'), KeyCode::Char('f')] {
+        for code in [KeyCode::Char('z'), KeyCode::Char('f')] {
             let action = handle_key_event(&mut app, press(code, KeyModifiers::NONE), &mut tasks);
             assert!(matches!(action, Action::Continue), "{code:?} swallowed");
         }

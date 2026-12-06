@@ -745,7 +745,7 @@ fn test_help_overlay_shows_version_info() {
             text.contains(&version),
             "{w}x{h} missing {version}:\n{text}"
         );
-        assert!(text.contains("Esc to close"), "{w}x{h}:\n{text}");
+        assert!(text.contains("q/Esc close"), "{w}x{h}:\n{text}");
         assert!(text.contains(" Help "), "{w}x{h}:\n{text}");
     }
 }
@@ -1171,7 +1171,7 @@ fn test_help_overlay_fits_min_size(#[case] height: u16, #[case] stats: bool) {
     app.toggle_help();
     let buffer = render_at(&mut app, 60, height);
     assert!(!buffer_contains(&buffer, "too small"));
-    assert!(buffer_contains(&buffer, "Esc to close"));
+    assert!(buffer_contains(&buffer, "q/Esc close"));
     assert!(buffer_contains(&buffer, "CPU/MEM graph"));
     assert!(buffer_contains(&buffer, "quit"), "last table row not cut");
     let version = format!("v{}", ci_tui::cli::VERSION_INFO);

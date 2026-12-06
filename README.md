@@ -138,7 +138,8 @@ Changed files are detected against `origin/{base_branch}`, then `{base_branch}`,
 
 | Key | Action |
 |-----|--------|
-| `q` / `Ctrl-C` | Quit |
+| `Ctrl-C` | Quit, from anywhere (help overlay, search prompt) |
+| `q` | Quit; closes the help overlay when it is open, and is text while typing a search |
 | `j`/`k`, `↓`/`↑` | Select check or group header |
 | `Space` / `Enter` | Fold / unfold selected group (fully passed groups fold automatically) |
 | `PgUp`/`PgDn` | Scroll output |
@@ -192,7 +193,7 @@ The exit code tells scripts why a run failed, so `ci-tui && git push` is safe:
 | `1` | A check without `allow_failure` failed (TUI, `--simple`; also one a failed group pre-command kept from running), or a fix command or its verification re-run failed (`--fix`; not for `allow_failure` checks) |
 | `2` | Config error: missing / unparsable / invalid config (also `ci-tui validate`), `ci-tui init` refusing to overwrite, bad flag value (e.g. unknown `--only` id, no `--files` path inside the project) |
 | `3` | Git or environment error: base ref / `--staged` detection failed (also a base ref with no merge base with `HEAD`, e.g. in a shallow clone), Docker setup that cannot start a container when non-on-demand checks / fix commands would run in docker mode (Docker unreachable or not answering within 10s, an unset or empty variable leaving a `docker.volume_mount` section empty or a section empty after expansion, a `docker.volume_mount` variable whose value is not valid UTF-8 even when nothing would run, `docker compose config` failing for `docker.project_dir` (e.g. no or an invalid compose file), a service the checks use missing from the compose file), `--watch` file watcher failed to start (e.g. inotify watch limit), stdout write failed other than by a closed pipe (e.g. full disk: the run stops at once), a `--format json` / `junit` report that cannot be written (on stdout also when it is closed: `--format json \| head`) when no check failed (a failed check exits `1`, the write error is still reported), other runtime errors |
-| `130` | Interrupted: Ctrl-C in `--simple` / `--fix`; in the TUI, quitting (`q` / `Ctrl-C` / `kill -INT`) before the run settled (a check, pre-command, retry, fix or `R` refresh still in flight). A check that already failed makes it `1`. Ctrl-C in `$PAGER` / `$EDITOR` (`o` / `O`) never quits ci-tui |
+| `130` | Interrupted: Ctrl-C in `--simple` / `--fix`; in the TUI, quitting (`q` / `Ctrl-C` / `kill -INT`) before the run settled (a check, pre-command, retry, fix or `R` refresh still in flight). A check that already failed makes it `1`. Ctrl-C in `$PAGER` / `$EDITOR` (`o` / `O`) never quits ci-tui; a `kill -INT` sent while one is open quits once it exits |
 
 Simple mode is auto-enabled when stdout is not a terminal, so `ci-tui` works as a CI runner. This repo dogfoods it: its own [`ci-tui.yaml`](ci-tui.yaml) runs fmt, clippy and tests in the dev image (`make build-dev`, then `HOST_PWD=$PWD ci-tui`).
 
