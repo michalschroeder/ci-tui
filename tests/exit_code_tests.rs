@@ -405,3 +405,96 @@ fn version_flags_print_version_hash_and_build_date() {
         );
     }
 }
+
+// Edge case: raw YAML, markers show whether the pre-command / check ran.
+/// Local-mode config: group `g` whose pre-command touches `pre-ran` and
+/// check `c` running `command`
+fn marker_yaml(command: &str) -> String {
+    format!(
+        "{YAML_HEAD}runner: local
+checks:
+  g:
+    pre_commands:
+      - {{ name: p, command: 'touch pre-ran' }}
+    checks:
+      c: {{ name: C, command: '{command}' }}
+"
+    )
+}
+
+/// Where ci-tui's stdout goes when it is not a terminal
+#[derive(Clone, Copy)]
+enum NoTty {
+    Pipe,
+    File,
+}
+
+/// Run ci-tui in `dir` with `args`, stdout piped or redirected to `out.txt`
+fn run_without_tty(dir: &Path, args: &[&str], sink: NoTty) -> Output {
+    let mut command = common::ci_tui_command(dir);
+    command.args(args);
+    if let NoTty::File = sink {
+        command.stdout(std::fs::File::create(dir.join("out.txt")).unwrap());
+    }
+    command.output().unwrap()
+}
+
+/// #327: `--watch | cat` / `--watch > file` is a usage error, nothing runs
+#[rstest::rstest]
+#[case::piped(NoTty::Pipe)]
+#[case::redirected(NoTty::File)]
+fn watch_without_terminal_exits_2_running_nothing(#[case] sink: NoTty) {
+    let tmp = common::project(&marker_yaml("touch ran"), false);
+    let out = run_without_tty(tmp.path(), &["--watch", "--files", "a.rs"], sink);
+    assert_code(&out, exit::CONFIG_ERROR);
+    let err = stderr(&out);
+    assert!(err.contains(ci_tui::cli::WATCH_NEEDS_TTY), "{err}");
+    for marker in ["ran", "pre-ran"] {
+        assert!(!tmp.path().join(marker).exists(), "{marker} exists");
+    }
+    let printed = match sink {
+        NoTty::Pipe => stdout(&out),
+        NoTty::File => std::fs::read_to_string(tmp.path().join("out.txt")).unwrap(),
+    };
+    assert_eq!(printed, "");
+}
+
+/// #327: the `--watch` error comes before the config is found or loaded,
+/// like a flag conflict
+#[rstest::rstest]
+#[case::unparsable("checks: [not, a, map", &[])]
+#[case::missing_config_file("", &["-c", "nope.yaml"])]
+fn watch_without_terminal_wins_over_config_error(#[case] config: &str, #[case] extra: &[&str]) {
+    let args = [&["--watch", "--files", "a.rs"], extra].concat();
+    let (_tmp, out) = run_config(config, &args);
+    assert_code(&out, exit::CONFIG_ERROR);
+    let err = stderr(&out);
+    assert!(err.contains(ci_tui::cli::WATCH_NEEDS_TTY), "{err}");
+    assert!(
+        !err.contains("ci-tui.yaml") && !err.contains("nope.yaml"),
+        "{err}"
+    );
+}
+
+/// #327: no config anywhere: the `--watch` error, not the missing-config one
+#[test]
+fn watch_without_terminal_wins_over_missing_config() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = run_ci_tui(tmp.path(), &["--watch"]);
+    assert_code(&out, exit::CONFIG_ERROR);
+    let err = stderr(&out);
+    assert!(err.contains(ci_tui::cli::WATCH_NEEDS_TTY), "{err}");
+    assert!(!err.contains("is required"), "{err}");
+}
+
+/// `--exit-on-finish` without a terminal still runs once in simple mode
+#[rstest::rstest]
+#[case::passing("touch ran", exit::SUCCESS)]
+#[case::failing("touch ran; false", exit::CHECKS_FAILED)]
+fn exit_on_finish_without_terminal_runs_once(#[case] command: &str, #[case] code: i32) {
+    let tmp = common::project(&marker_yaml(command), false);
+    let args = ["--exit-on-finish", "--files", "a.rs"];
+    let out = run_without_tty(tmp.path(), &args, NoTty::Pipe);
+    assert_code(&out, code);
+    assert!(tmp.path().join("ran").exists() && tmp.path().join("pre-ran").exists());
+}

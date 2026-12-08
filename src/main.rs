@@ -182,6 +182,11 @@ fn init_color(colors: color::ConsoleColor) {
 async fn run() -> Result<i32> {
     let cli = Cli::parse_checked();
     init_color(cli.color());
+    // `--watch` needs the TUI: a usage error before any config is read, like
+    // the flag conflicts clap reports
+    if let Some(e) = cli.terminal_error(std::io::stdout().is_terminal()) {
+        e.exit();
+    }
 
     if let Some(command) = cli.command {
         return run_subcommand(command, cli.config).map(|()| exit::SUCCESS);
