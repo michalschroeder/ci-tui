@@ -400,14 +400,23 @@ impl Report<'_> {
             secs(self.duration_ms)
         );
         // Results arrive group by group
+        let mut timed = Vec::new();
         for results in self.results.chunk_by(|a, b| self.group(a) == self.group(b)) {
             let group = self.group(&results[0]);
+            timed.push(group);
             let time = self.group_duration_ms(group);
             write_testsuite(&mut buf, self.checks, group, time, results);
         }
+        // A group cut off in its setup has only this suite: it carries the
+        // group's time, unless its results' suite already did
         let not_run = self.not_run();
         for checks in not_run.chunk_by(|a, b| a.group() == b.group()) {
-            write_not_run_testsuite(&mut buf, checks);
+            let group = checks[0].group();
+            let time = match timed.contains(&group) {
+                true => 0,
+                false => self.group_duration_ms(group),
+            };
+            write_not_run_testsuite(&mut buf, checks, time);
         }
         buf.push_str("</testsuites>\n");
         buf
@@ -474,13 +483,14 @@ fn write_testsuite(
 }
 
 /// One `<testsuite>` element for `checks` (one group) a stdout write error
-/// kept from running: each skipped as not run
-fn write_not_run_testsuite(buf: &mut String, checks: &[&CheckToRun]) {
+/// kept from running: each skipped as not run, the suite taking `time_ms`
+fn write_not_run_testsuite(buf: &mut String, checks: &[&CheckToRun], time_ms: u64) {
     let group = xml(checks[0].group());
     let n = checks.len();
     let _ = writeln!(
         buf,
-        "  <testsuite name=\"{group}\" tests=\"{n}\" failures=\"0\" errors=\"0\" skipped=\"{n}\" time=\"0.000\">"
+        "  <testsuite name=\"{group}\" tests=\"{n}\" failures=\"0\" errors=\"0\" skipped=\"{n}\" time=\"{}\">",
+        secs(time_ms)
     );
     for check in checks {
         let _ = writeln!(
@@ -787,6 +797,31 @@ mod tests {
         );
         assert_eq!(doc["checks"][1]["group"], "quality");
         assert_eq!(doc["checks"][1]["duration_ms"], 0);
+    }
+
+    /// #326: a group cut off in its setup (no result) keeps its wall time
+    /// on its not-run suite; a group whose results' suite carries it
+    /// counts it once
+    #[test]
+    fn test_junit_not_run_suite_takes_group_time_once() {
+        let (checks, results) = fixture();
+        let report = Report {
+            group_durations_ms: vec![("quality".into(), 2000), ("tests".into(), 350)],
+            ..cut_off_report(&checks, &results)
+        };
+        let doc = report.junit();
+        assert!(
+            doc.contains("<testsuite name=\"quality\" tests=\"1\" failures=\"1\" errors=\"0\" skipped=\"0\" time=\"2.000\">"),
+            "{doc}"
+        );
+        assert!(
+            doc.contains("<testsuite name=\"quality\" tests=\"1\" failures=\"0\" errors=\"0\" skipped=\"1\" time=\"0.000\">"),
+            "{doc}"
+        );
+        assert!(
+            doc.contains("<testsuite name=\"tests\" tests=\"1\" failures=\"0\" errors=\"0\" skipped=\"1\" time=\"0.350\">"),
+            "{doc}"
+        );
     }
 
     #[test]

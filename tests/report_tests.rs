@@ -238,12 +238,19 @@ fn junit_suite_time_is_group_wall_time() {
     let doc = stdout(&out);
     let total = time_of(&doc, "<testsuites ");
 
-    let cases: u64 = ["p1", "p2", "p3"]
+    let case_times: Vec<u64> = ["p1", "p2", "p3"]
         .iter()
         .map(|id| case_time(&doc, id))
-        .sum();
+        .collect();
+    let cases: u64 = case_times.iter().sum();
+    let longest = *case_times.iter().max().unwrap();
     let par = suite_time(&doc, "par");
     assert!(cases >= 1500, "testcase times are the checks' own: {doc}");
+    // Each testcase ran inside the suite's interval
+    assert!(
+        par >= longest,
+        "par {par} below its longest case {longest}: {doc}"
+    );
     assert!(
         par < cases,
         "par {par} not below its cases' sum {cases}: {doc}"
@@ -278,5 +285,7 @@ fn junit_cached_group_suite_time_is_about_zero() {
     let doc = stdout(&second);
     let cached = "<testcase name=\"bad\" classname=\"tests\" time=\"0.000\"/>";
     assert!(doc.contains(cached), "{doc}");
-    assert!(suite_time(&doc, "tests") < ran, "{doc}");
+    // Relative to the first run, so CI load cannot fail it
+    let suite = suite_time(&doc, "tests");
+    assert!(suite < ran / 3, "cached suite {suite} vs run {ran}: {doc}");
 }

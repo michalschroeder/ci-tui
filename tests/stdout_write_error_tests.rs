@@ -580,3 +580,67 @@ fn fix_cut_at_group_end_starts_no_next_group() {
         "g2's pre-command ran after the cut"
     );
 }
+
+/// Edge case: group `g1`'s pre-command `p1` (`on_failure: continue`) takes
+/// 0.35 s, waits for the gate, then fails ignored: printing that failure
+/// cuts the run with no result in `g1`; group `g2` never starts
+fn cut_at_ignored_pre_command() -> String {
+    format!(
+        "{YAML_HEAD}runner: local
+checks:
+  g1:
+    pre_commands:
+      - name: p1
+        command: sleep 0.35; touch p1_started; {AWAIT_GATE}; exit 1
+        on_failure: continue
+    checks:
+      c1:
+        name: C1
+        command: 'true'
+  g2:
+    checks:
+      c2:
+        name: C2
+        command: 'true'
+"
+    )
+}
+
+/// `time` (ms) of the `<testsuite name="group"` line in JUnit `doc`
+fn suite_time(doc: &str, group: &str) -> u64 {
+    let line = doc
+        .lines()
+        .find(|l| l.contains(&format!("<testsuite name=\"{group}\"")))
+        .unwrap_or_else(|| panic!("no suite {group}: {doc}"));
+    let (_, rest) = line.split_once(" time=\"").unwrap();
+    rest.split('"')
+        .next()
+        .unwrap()
+        .replace('.', "")
+        .parse()
+        .unwrap()
+}
+
+/// #326: a group cut off in its setup keeps its wall time on its not-run
+/// JUnit suite; a group that never started takes none
+#[test]
+fn simple_cut_in_setup_keeps_group_time_in_junit() {
+    let tmp = project(&cut_at_ignored_pre_command(), false);
+    let args = [
+        "--simple",
+        "--no-color",
+        "--files",
+        "a.rs",
+        "--format",
+        "junit",
+        "--output",
+        "r.xml",
+    ];
+    let (out, _) = run_cut_at(tmp.path(), &args, "p1_started");
+    assert_code(&out, exit::SUCCESS);
+    assert_no_panic(&out);
+    let doc = std::fs::read_to_string(tmp.path().join("r.xml")).unwrap();
+    assert!(doc.contains("<skipped message=\"not run"), "{doc}");
+    assert!(suite_time(&doc, "g1") >= 350, "{doc}");
+    assert_eq!(suite_time(&doc, "g2"), 0, "{doc}");
+}
