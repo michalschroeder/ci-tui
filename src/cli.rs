@@ -117,7 +117,8 @@ pub struct Cli {
 
     /// TUI only: re-run the checks a file save affects (like `r`), until you
     /// quit. Watches the repo; skips `ignore_patterns`, gitignored files,
-    /// editor temp files, `.git/`, `.ci-tui/` and nested repos
+    /// editor temp files, `.git/`, `.ci-tui/` and nested repos. Needs a
+    /// terminal: stdout not a TTY is a usage error (exit 2)
     #[arg(long, conflicts_with_all = ["simple", "list", "fix", "exit_on_finish"])]
     pub watch: bool,
 
@@ -255,13 +256,13 @@ impl Cli {
     }
 
     /// Color decision for this process: [`Self::color_choice`], whether
-    /// stdout / stderr are terminals and `NO_COLOR` (see
-    /// [`crate::color::ConsoleColor::decide`])
-    pub fn color(&self) -> crate::color::ConsoleColor {
+    /// stdout (`stdout_tty`, probed once by the caller) / stderr are
+    /// terminals and `NO_COLOR` (see [`crate::color::ConsoleColor::decide`])
+    pub fn color(&self, stdout_tty: bool) -> crate::color::ConsoleColor {
         use std::io::IsTerminal;
         crate::color::ConsoleColor::decide(
             self.color_choice(),
-            std::io::stdout().is_terminal(),
+            stdout_tty,
             std::io::stderr().is_terminal(),
             std::env::var_os(crate::color::NO_COLOR_ENV).as_deref(),
         )
@@ -360,7 +361,28 @@ fn find_config_dir<'a>(cwd: &'a Path, top: &Path) -> Option<&'a Path> {
         .find(|dir| dir.join(crate::commands::DEFAULT_CONFIG_FILE).is_file())
 }
 
+/// Usage error for `--watch` when stdout is not a terminal
+const WATCH_NEEDS_TTY: &str = "--watch needs a terminal: stdout is not a TTY";
+
 impl Cli {
+    /// Clap-styled usage error ([`CONFIG_ERROR`](crate::exit::CONFIG_ERROR))
+    /// for `--watch` when stdout is not a terminal (`stdout_tty`): simple
+    /// mode would take over and run once, so it is rejected like the
+    /// `--watch --simple` conflict. `--exit-on-finish` still runs once then.
+    /// Colored by `stderr_color` (the resolved `--color` / `--no-color`
+    /// decision for stderr), not clap's own policy.
+    pub fn terminal_error(&self, stdout_tty: bool, stderr_color: bool) -> Option<clap::Error> {
+        let color = match stderr_color {
+            true => clap::ColorChoice::Always,
+            false => clap::ColorChoice::Never,
+        };
+        (self.watch && !stdout_tty).then(|| {
+            Self::command()
+                .color(color)
+                .error(clap::error::ErrorKind::ArgumentConflict, WATCH_NEEDS_TTY)
+        })
+    }
+
     /// Apply CLI flags over the loaded config (base < `ci-tui.local.yaml` <
     /// flags): `--jobs` replaces `max_parallel`, `--notify` enables `notify`
     pub fn override_config(&self, config: &mut crate::config::CiConfig) {
@@ -635,6 +657,32 @@ mod tests {
     #[case::with_tui_flags(&["ci-tui", "--watch", "--notify", "-f", "a.rs", "--only", "x"], true)]
     fn test_watch_flag_parsed(#[case] args: &[&str], #[case] expected: bool) {
         assert_eq!(Cli::try_parse_checked(args).unwrap().watch, expected);
+    }
+
+    /// #327: `--watch` with stdout not a terminal is a usage error (exit 2)
+    #[rstest::rstest]
+    #[case::watch(&["ci-tui", "--watch"])]
+    #[case::watch_with_tui_flags(&["ci-tui", "--watch", "--notify", "-f", "a.rs"])]
+    fn test_watch_without_terminal_rejected(#[case] args: &[&str]) {
+        let cli = Cli::try_parse_checked(args).unwrap();
+        let err = cli
+            .terminal_error(false, false)
+            .expect("expected usage error");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        assert_eq!(err.exit_code(), crate::exit::CONFIG_ERROR);
+        assert!(err.to_string().contains(WATCH_NEEDS_TTY), "{err}");
+    }
+
+    /// Only `--watch` needs a terminal: on one it is fine, and without
+    /// `--watch` piped stdout means simple mode (`--exit-on-finish` too)
+    #[rstest::rstest]
+    #[case::watch_on_terminal(&["ci-tui", "--watch"], true)]
+    #[case::piped(&["ci-tui"], false)]
+    #[case::exit_on_finish_piped(&["ci-tui", "--exit-on-finish"], false)]
+    #[case::subcommand_piped(&["ci-tui", "validate"], false)]
+    fn test_terminal_error_none(#[case] args: &[&str], #[case] stdout_tty: bool) {
+        let cli = Cli::try_parse_checked(args).unwrap();
+        assert!(cli.terminal_error(stdout_tty, false).is_none());
     }
 
     #[rstest::rstest]

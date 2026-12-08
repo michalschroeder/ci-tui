@@ -158,8 +158,13 @@ pub struct Report<'a> {
     pub changed_files: usize,
     /// Deleted path count ([`ChangedFiles::deleted`])
     pub deleted_files: usize,
-    /// Wall time of the whole run
+    /// Wall time of the whole run (JUnit `<testsuites time>`)
     pub duration_ms: u64,
+    /// Wall time of each group that ran (its pre-commands included), by
+    /// group name: JUnit `<testsuite time>`; JSON leaves it out. Measured
+    /// one after another inside the run, so they add up to at most
+    /// `duration_ms`
+    pub group_durations_ms: Vec<(String, u64)>,
     /// Selected checks (name, group, fix command lookup)
     pub checks: &'a [CheckToRun],
     /// Results in group order
@@ -349,6 +354,15 @@ impl Report<'_> {
         self.check(result).map_or("", CheckToRun::group)
     }
 
+    /// Wall time of `group` ([`Self::group_durations_ms`]; 0 when not
+    /// recorded)
+    fn group_duration_ms(&self, group: &str) -> u64 {
+        self.group_durations_ms
+            .iter()
+            .find(|(g, _)| g == group)
+            .map_or(0, |&(_, ms)| ms)
+    }
+
     /// Checks a stdout write error kept from running ([`not_run_checks`]
     /// of an `incomplete` run; none otherwise)
     fn not_run(&self) -> Vec<&CheckToRun> {
@@ -406,9 +420,11 @@ impl Report<'_> {
         doc
     }
 
-    /// JUnit XML document: one `<testsuite>` per group (in run order), one
-    /// `<testcase>` per result; failures / timeouts carry `<failure>` with
-    /// the output (`<skipped message="allowed failure: ..">` for
+    /// JUnit XML document: one `<testsuite>` per group (in run order,
+    /// `time` its wall time from [`Self::group_durations_ms`]), one
+    /// `<testcase>` per result (`time` the check's own duration); failures
+    /// / timeouts carry `<failure>` with the output
+    /// (`<skipped message="allowed failure: ..">` for
     /// `allow_failure` checks), cancelled checks `<skipped/>`; checks
     /// without a result in an `incomplete` run follow, skipped as not run
     pub fn junit(&self) -> String {
@@ -420,12 +436,23 @@ impl Report<'_> {
             secs(self.duration_ms)
         );
         // Results arrive group by group
+        let mut timed = Vec::new();
         for results in self.results.chunk_by(|a, b| self.group(a) == self.group(b)) {
-            write_testsuite(&mut buf, self.checks, self.group(&results[0]), results);
+            let group = self.group(&results[0]);
+            timed.push(group);
+            let time = self.group_duration_ms(group);
+            write_testsuite(&mut buf, self.checks, group, time, results);
         }
+        // A group cut off in its setup has only this suite: it carries the
+        // group's time, unless its results' suite already did
         let not_run = self.not_run();
         for checks in not_run.chunk_by(|a, b| a.group() == b.group()) {
-            write_not_run_testsuite(&mut buf, checks);
+            let group = checks[0].group();
+            let time = match timed.contains(&group) {
+                true => 0,
+                false => self.group_duration_ms(group),
+            };
+            write_not_run_testsuite(&mut buf, checks, time);
         }
         buf.push_str("</testsuites>\n");
         buf
@@ -468,16 +495,22 @@ fn failure_body(result: &CheckResult) -> String {
     parts.join("\n")
 }
 
-/// One `<testsuite>` element for `group`'s `results` (of `checks`); `time`
-/// sums them
-fn write_testsuite(buf: &mut String, checks: &[CheckToRun], group: &str, results: &[CheckResult]) {
-    let time: u64 = results.iter().map(|r| r.duration_ms).sum();
+/// One `<testsuite>` element for `group`'s `results` (of `checks`), taking
+/// `time_ms`: the group's wall time, not the sum of its results' (parallel
+/// checks overlap)
+fn write_testsuite(
+    buf: &mut String,
+    checks: &[CheckToRun],
+    group: &str,
+    time_ms: u64,
+    results: &[CheckResult],
+) {
     let _ = writeln!(
         buf,
         "  <testsuite name=\"{}\" {} time=\"{}\">",
         xml(group),
         counts(&Summary::of(checks, results)),
-        secs(time)
+        secs(time_ms)
     );
     for result in results {
         write_testcase(buf, group, result, severity_in(checks, result));
@@ -486,13 +519,14 @@ fn write_testsuite(buf: &mut String, checks: &[CheckToRun], group: &str, results
 }
 
 /// One `<testsuite>` element for `checks` (one group) a stdout write error
-/// kept from running: each skipped as not run
-fn write_not_run_testsuite(buf: &mut String, checks: &[&CheckToRun]) {
+/// kept from running: each skipped as not run, the suite taking `time_ms`
+fn write_not_run_testsuite(buf: &mut String, checks: &[&CheckToRun], time_ms: u64) {
     let group = xml(checks[0].group());
     let n = checks.len();
     let _ = writeln!(
         buf,
-        "  <testsuite name=\"{group}\" tests=\"{n}\" failures=\"0\" errors=\"0\" skipped=\"{n}\" time=\"0.000\">"
+        "  <testsuite name=\"{group}\" tests=\"{n}\" failures=\"0\" errors=\"0\" skipped=\"{n}\" time=\"{}\">",
+        secs(time_ms)
     );
     for check in checks {
         let _ = writeln!(
@@ -713,6 +747,9 @@ mod tests {
             changed_files: 3,
             deleted_files: 1,
             duration_ms: 5000,
+            // `quality`'s wall time, not its results' sum (1.234 s);
+            // `tests` not recorded
+            group_durations_ms: vec![("quality".into(), 2000)],
             checks,
             results,
             summary: Summary::of(checks, results),
@@ -741,6 +778,8 @@ mod tests {
         assert_eq!(doc["changed_files"], 3);
         assert_eq!(doc["deleted_files"], 1);
         assert_eq!(doc["duration_ms"], 5000);
+        // No per-group durations in JSON
+        assert!(doc.get("group_durations_ms").is_none());
         assert_eq!(
             doc["summary"],
             serde_json::json!({"total": 3, "passed": 1, "failed": 2, "warnings": 0, "cached": 1, "skipped": 0, "on_demand": 0, "not_run": 0, "incomplete": false})
@@ -794,6 +833,31 @@ mod tests {
         );
         assert_eq!(doc["checks"][1]["group"], "quality");
         assert_eq!(doc["checks"][1]["duration_ms"], 0);
+    }
+
+    /// #326: a group cut off in its setup (no result) keeps its wall time
+    /// on its not-run suite; a group whose results' suite carries it
+    /// counts it once
+    #[test]
+    fn test_junit_not_run_suite_takes_group_time_once() {
+        let (checks, results) = fixture();
+        let report = Report {
+            group_durations_ms: vec![("quality".into(), 2000), ("tests".into(), 350)],
+            ..cut_off_report(&checks, &results)
+        };
+        let doc = report.junit();
+        assert!(
+            doc.contains("<testsuite name=\"quality\" tests=\"1\" failures=\"1\" errors=\"0\" skipped=\"0\" time=\"2.000\">"),
+            "{doc}"
+        );
+        assert!(
+            doc.contains("<testsuite name=\"quality\" tests=\"1\" failures=\"0\" errors=\"0\" skipped=\"1\" time=\"0.000\">"),
+            "{doc}"
+        );
+        assert!(
+            doc.contains("<testsuite name=\"tests\" tests=\"1\" failures=\"0\" errors=\"0\" skipped=\"1\" time=\"0.350\">"),
+            "{doc}"
+        );
     }
 
     #[test]
@@ -919,11 +983,12 @@ mod tests {
         let doc = report(&checks, &results).junit();
         assert!(doc.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites name=\"ci-tui\" tests=\"3\" failures=\"2\" errors=\"0\" skipped=\"0\" time=\"5.000\">\n"), "{doc}");
         assert!(
-            doc.contains("<testsuite name=\"quality\" tests=\"2\" failures=\"1\" errors=\"0\" skipped=\"0\" time=\"1.234\">"),
+            doc.contains("<testsuite name=\"quality\" tests=\"2\" failures=\"1\" errors=\"0\" skipped=\"0\" time=\"2.000\">"),
             "{doc}"
         );
+        // No recorded wall time: 0, not the results' sum
         assert!(
-            doc.contains("<testsuite name=\"tests\" tests=\"1\" failures=\"1\" errors=\"0\" skipped=\"0\" time=\"1.234\">"),
+            doc.contains("<testsuite name=\"tests\" tests=\"1\" failures=\"1\" errors=\"0\" skipped=\"0\" time=\"0.000\">"),
             "{doc}"
         );
         // Escaped, ANSI stripped, \x01 dropped
