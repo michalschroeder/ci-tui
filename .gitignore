@@ -18,6 +18,7 @@
 # Git worktrees
 .worktrees/
 .claude/worktrees/
+.claude/worktrees/
 
 # ci-tui saved logs ('w' key)
 .ci-tui/

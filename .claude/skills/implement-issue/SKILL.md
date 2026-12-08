@@ -61,4 +61,4 @@ Gaps go to the engineer via SendMessage as one numbered list (one test per fix);
    - `Closes #N`.
 4. `gh pr checks --watch`; a red check is a gap (back to step 4).
 
-Done when the PR URL exists and checks are green; report it, plus the worktree path if one was used (leave it in place: the user removes it). If push or `gh pr create` fails, stop and report the error; never force-push. If a PR already exists for the branch, report its URL instead.
+Done when the PR URL exists and checks are green; report it, plus the worktree path if one was used (leave it in place: `cleanup-pr` removes it once the PR is merged). If push or `gh pr create` fails, stop and report the error; never force-push. If a PR already exists for the branch, report its URL instead.
