@@ -4,7 +4,7 @@
 use ci_tui::exit;
 
 mod common;
-use common::{assert_code, run_ci_tui_env, run_config_env, stdout};
+use common::{assert_code, project, run_ci_tui_env, run_config_env, simple_run, stdout};
 
 // Edge case: the binary reads a YAML file from disk, so configs stay raw YAML.
 /// Local-mode config: group `lint` with passing `ok`, group `tests` with
@@ -179,4 +179,113 @@ fn text_output_without_github_actions_has_no_annotations() {
         "{text}"
     );
     assert!(text.contains("── UNIT TESTS ──"), "{text}");
+}
+
+// Edge case: raw YAML with timed commands; `max_parallel: 3` so the
+// parallel group overlaps on any CPU count.
+/// Local-mode config: sequential group `setup` (pre-command sleeping 0.5 s,
+/// instant `quick`), then parallel group `par` (`p1`..`p3`, 0.5 s each)
+const TIMED: &str = "version: 2
+runner: local
+max_parallel: 3
+git:
+  base_branch: main
+  fallback_branch: HEAD~1
+file_patterns: {}
+checks:
+  setup:
+    pre_commands:
+      - { name: prepare, command: 'sleep 0.5' }
+    checks:
+      quick: { name: Quick, command: 'true' }
+  par:
+    parallel: true
+    checks:
+      p1: { name: P1, command: 'sleep 0.5' }
+      p2: { name: P2, command: 'sleep 0.5' }
+      p3: { name: P3, command: 'sleep 0.5' }
+";
+
+/// `time` attribute of `doc`'s first line containing `element`, in ms
+/// (exact: the report writes seconds with 3 decimals)
+fn time_of(doc: &str, element: &str) -> u64 {
+    let line = doc
+        .lines()
+        .find(|l| l.contains(element))
+        .unwrap_or_else(|| panic!("no {element} in {doc}"));
+    let (_, rest) = line.split_once(" time=\"").unwrap();
+    let secs = rest.split('"').next().unwrap();
+    secs.replace('.', "").parse().unwrap()
+}
+
+/// `time` of `<testsuite name="group">`
+fn suite_time(doc: &str, group: &str) -> u64 {
+    time_of(doc, &format!("<testsuite name=\"{group}\""))
+}
+
+/// `time` of `<testcase name="id">`
+fn case_time(doc: &str, id: &str) -> u64 {
+    time_of(doc, &format!("<testcase name=\"{id}\""))
+}
+
+/// #326: each `<testsuite time>` is its group's wall time: pre-commands
+/// included, overlapping parallel checks counted once, all suites within
+/// the run's total
+#[test]
+fn junit_suite_time_is_group_wall_time() {
+    let (_tmp, out) = run_config_env(TIMED, &["--format", "junit", "-f", "a.rs"], &[]);
+    assert_code(&out, exit::SUCCESS);
+    let doc = stdout(&out);
+    let total = time_of(&doc, "<testsuites ");
+
+    let case_times: Vec<u64> = ["p1", "p2", "p3"]
+        .iter()
+        .map(|id| case_time(&doc, id))
+        .collect();
+    let cases: u64 = case_times.iter().sum();
+    let longest = *case_times.iter().max().unwrap();
+    let par = suite_time(&doc, "par");
+    assert!(cases >= 1500, "testcase times are the checks' own: {doc}");
+    // Each testcase ran inside the suite's interval
+    assert!(
+        par >= longest,
+        "par {par} below its longest case {longest}: {doc}"
+    );
+    assert!(
+        par < cases,
+        "par {par} not below its cases' sum {cases}: {doc}"
+    );
+    assert!(par <= total, "{doc}");
+
+    let setup = suite_time(&doc, "setup");
+    let quick = case_time(&doc, "quick");
+    assert!(
+        setup >= quick + 500,
+        "setup {setup} without its pre-command: {doc}"
+    );
+
+    let suites = setup + par;
+    assert!(suites <= total, "suites {suites} > total {total}: {doc}");
+}
+
+/// #326: testcase time stays the check's own; a group of only cached
+/// checks takes about no time
+#[test]
+fn junit_cached_group_suite_time_is_about_zero() {
+    let tmp = project(&config("'sleep 0.3'"), true);
+    let junit = ["--format", "junit"];
+    let first = simple_run(tmp.path(), &junit);
+    assert_code(&first, exit::SUCCESS);
+    let doc = stdout(&first);
+    let ran = case_time(&doc, "bad");
+    assert!(ran >= 300, "{doc}");
+
+    let second = simple_run(tmp.path(), &junit);
+    assert_code(&second, exit::SUCCESS);
+    let doc = stdout(&second);
+    let cached = "<testcase name=\"bad\" classname=\"tests\" time=\"0.000\"/>";
+    assert!(doc.contains(cached), "{doc}");
+    // Relative to the first run, so CI load cannot fail it
+    let suite = suite_time(&doc, "tests");
+    assert!(suite < ran / 3, "cached suite {suite} vs run {ran}: {doc}");
 }

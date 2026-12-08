@@ -72,10 +72,10 @@ pub async fn run_with_executor(
     executor: Arc<dyn CommandExecutor>,
 ) -> Result<Vec<CheckResult>> {
     let run = SimpleRun::new(config, &project_root, executor, Console::QUIET);
-    let mut results = Vec::new();
-    run.run_groups(&checks, &mut ResultCache::disabled(), &mut results)
+    let mut log = RunLog::default();
+    run.run_groups(&checks, &mut ResultCache::disabled(), &mut log)
         .await?;
-    Ok(results)
+    Ok(log.results)
 }
 
 /// Run checks in simple console mode (no TUI).
@@ -108,24 +108,25 @@ pub async fn run(
     let console = Console::of(&report);
     let executor = Arc::new(crate::runner::RealCommandExecutor);
     let run = SimpleRun::new(config, &project_root, executor, console);
-    let mut all_results = Vec::new();
+    let mut log = RunLog::default();
     let printed = run
-        .print_and_run(&changed_files, &checks, &mut cache, &mut all_results)
+        .print_and_run(&changed_files, &checks, &mut cache, &mut log)
         .await;
 
     let elapsed = start_time.elapsed();
     let summary = match printed {
-        Ok(()) => Summary::of(&checks, &all_results),
+        Ok(()) => Summary::of(&checks, &log.results),
         // Cut off: the reports list the checks left without a result
-        Err(_) => Summary::of(&checks, &all_results).cut_off(&checks, &all_results),
+        Err(_) => Summary::of(&checks, &log.results).cut_off(&checks, &log.results),
     };
     let run = Report {
         base_ref: &changed_files.base_ref,
         changed_files: changed_files.files.len(),
         deleted_files: changed_files.deleted.len(),
-        duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        duration_ms: time::millis(elapsed),
+        group_durations_ms: log.group_durations_ms,
         checks: &checks,
-        results: &all_results,
+        results: &log.results,
         summary,
     };
     // No summary after a failed write
@@ -153,6 +154,16 @@ fn exit_code(printed: Printed, written: Result<()>, failed: usize) -> Result<i32
         0 => crate::exit::SUCCESS,
         _ => crate::exit::CHECKS_FAILED,
     })
+}
+
+/// What a run produced so far
+#[derive(Default)]
+struct RunLog {
+    /// Results in group order
+    results: Vec<CheckResult>,
+    /// Wall time of each group that ran (its setup included; blocked, or
+    /// cut off by a failed print, too), by group name, in run order
+    group_durations_ms: Vec<(String, u64)>,
 }
 
 /// What a run prints, and where
@@ -224,7 +235,7 @@ impl SimpleRun {
         changed_files: &ChangedFiles,
         checks: &[CheckToRun],
         cache: &mut ResultCache,
-        results: &mut Vec<CheckResult>,
+        log: &mut RunLog,
     ) -> Printed {
         if self.console.text {
             cprintln!(
@@ -234,41 +245,37 @@ impl SimpleRun {
             )?;
             cprintln!()?;
         }
-        self.run_groups(checks, cache, results).await
+        self.run_groups(checks, cache, log).await
     }
 
     /// Run `checks` group by group (see [`Self::run_group`]), printing each
-    /// group and recording its results in `cache`; all results in order go
-    /// to `results`. A failed stdout write stops the run there: the
-    /// running pre-command is killed and no later group starts; the groups
-    /// finished before (incl. one whose result lines failed to print, or
-    /// whose checks a failed pre-command blocked) keep their results.
+    /// group and recording its results in `cache`; all results in order,
+    /// and each group's wall time, go to `log`. A failed stdout write
+    /// stops the run there: the running pre-command is killed and no later
+    /// group starts; the groups finished before (incl. one whose result
+    /// lines failed to print, or whose checks a failed pre-command
+    /// blocked) keep their results.
     async fn run_groups(
         &self,
         checks: &[CheckToRun],
         cache: &mut ResultCache,
-        results: &mut Vec<CheckResult>,
+        log: &mut RunLog,
     ) -> Printed {
         let mut stopped = None;
         for (group_name, group_checks) in group_checks(checks) {
-            self.run_and_print_group(
-                group_name,
-                group_checks,
-                checks,
-                cache,
-                &mut stopped,
-                results,
-            )
-            .await?;
+            self.run_and_print_group(group_name, group_checks, checks, cache, &mut stopped, log)
+                .await?;
         }
         Ok(())
     }
 
-    /// Print and run one group, appending its results to `results` (in
-    /// order: cached, then run) once its checks finished or were blocked
-    /// (also when the print of the pre-command that blocked them failed);
-    /// nothing (no header, no blank line) for a group without a cached or
-    /// runnable check, i.e. only on-demand / skipped ones
+    /// Print and run one group, appending its results to `log` (in order:
+    /// cached, then run) once its checks finished or were blocked (also
+    /// when the print of the pre-command that blocked them failed), with
+    /// the wall time of [`Self::run_group`] (setup and checks; ≈0 when
+    /// all are cached); nothing (no header, no blank line) for a group
+    /// without a cached or runnable check, i.e. only on-demand / skipped
+    /// ones
     async fn run_and_print_group(
         &self,
         group_name: &str,
@@ -276,7 +283,7 @@ impl SimpleRun {
         checks: &[CheckToRun],
         cache: &mut ResultCache,
         stopped: &mut Option<RunStop>,
-        results: &mut Vec<CheckResult>,
+        log: &mut RunLog,
     ) -> Printed {
         // Unchanged since their last pass: listed first as cached, not run
         let (cached, group_checks) = cache.split_fresh(group_checks);
@@ -284,13 +291,18 @@ impl SimpleRun {
             return Ok(());
         }
         self.print_group_start(group_name)?;
+        let started = Instant::now();
         let (ran, printed) = self.run_group(group_name, group_checks, stopped).await;
+        let elapsed = time::millis(started.elapsed());
+        log.group_durations_ms
+            .push((group_name.to_string(), elapsed));
         record(cache, checks, &ran);
-        let start = results.len();
-        results.extend(cached.iter().map(|c| CheckResult::cached(c.id())));
-        results.extend(ran);
+        let start = log.results.len();
+        log.results
+            .extend(cached.iter().map(|c| CheckResult::cached(c.id())));
+        log.results.extend(ran);
         printed?;
-        self.print_results(checks, &results[start..])?;
+        self.print_results(checks, &log.results[start..])?;
         self.print_group_end()
     }
 
@@ -886,6 +898,7 @@ mod tests {
             changed_files: 1,
             deleted_files: 0,
             duration_ms: 0,
+            group_durations_ms: Vec::new(),
             checks: &checks,
             results,
             summary: Summary::of(&checks, results),
@@ -971,6 +984,7 @@ mod tests {
             changed_files: 1,
             deleted_files: 0,
             duration_ms: 0,
+            group_durations_ms: Vec::new(),
             checks,
             results,
             summary: Summary::of(checks, results),

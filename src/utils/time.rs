@@ -33,6 +33,12 @@ pub(crate) fn format(ms: u64) -> String {
     }
 }
 
+/// `elapsed` in whole milliseconds: truncated, so parts measured inside a
+/// whole never add up to more than it (`u64::MAX` past that)
+pub(crate) fn millis(elapsed: std::time::Duration) -> u64 {
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// Format a std::time::Duration to human-readable string.
 ///
 /// Returns:
@@ -100,6 +106,15 @@ mod tests {
     #[case(3600000, "60m 0s")]
     fn test_format_duration(#[case] ms: u64, #[case] expected: &str) {
         assert_eq!(format(ms), expected);
+    }
+
+    #[rstest]
+    #[case(0, 0)]
+    #[case(999_999, 0)]
+    #[case(1_999_999, 1)]
+    #[case(1_500_000_000, 1500)]
+    fn test_millis_truncates(#[case] nanos: u64, #[case] expected: u64) {
+        assert_eq!(millis(std::time::Duration::from_nanos(nanos)), expected);
     }
 
     #[rstest]
