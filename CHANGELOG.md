@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.2.2](https://github.com/michalschroeder/ci-tui/compare/v1.2.1...v1.2.2) (2026-12-08)
+
+
+### Bug Fixes
+
+* **deps:** update rust crate ansi-to-tui to v9 ([#384](https://github.com/michalschroeder/ci-tui/issues/384)) ([9ac9832](https://github.com/michalschroeder/ci-tui/commit/9ac9832e85e4631f2c3abc75bc09ba7766bb37a2))
+* make JUnit testsuite time the group's wall time ([#387](https://github.com/michalschroeder/ci-tui/issues/387)) ([f36e599](https://github.com/michalschroeder/ci-tui/commit/f36e5992b963840a7b81371878c8d780fa40b24b))
+* reject --watch when stdout is not a terminal ([#386](https://github.com/michalschroeder/ci-tui/issues/386)) ([56a230c](https://github.com/michalschroeder/ci-tui/commit/56a230cbabec07420ccedbd314e203b8ffc2a50a))
+* truncate --output in place at start instead of unlinking it ([#388](https://github.com/michalschroeder/ci-tui/issues/388)) ([c779ac5](https://github.com/michalschroeder/ci-tui/commit/c779ac5153f0fc2328c2d6ebf4a801aaa1dfcf60))
+
 ## [1.2.1](https://github.com/michalschroeder/ci-tui/compare/v1.2.0...v1.2.1) (2026-12-06)
 
 
