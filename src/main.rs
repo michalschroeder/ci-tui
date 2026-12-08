@@ -70,7 +70,23 @@ fn changed_files(
         cli_files(&cli.files, cwd, exec_root)?
     };
     changed_files.apply_ignore_patterns(config.compiled_ignore_patterns());
+    if let Some(output) = &cli.output {
+        changed_files.exclude(&report_paths(output, cwd, exec_root));
+    }
     Ok((changed_files, warnings))
+}
+
+/// The `--output` file relative to `exec_root`: as given and, through a
+/// symlink, its target (each when inside it). It was created at start, so an
+/// untracked report would otherwise be a changed file selecting checks.
+fn report_paths(
+    output: &std::path::Path,
+    cwd: &std::path::Path,
+    exec_root: &std::path::Path,
+) -> Vec<String> {
+    let mut paths = vec![output.to_path_buf()];
+    paths.extend(cwd.join(output).canonicalize().ok());
+    git::resolve_cli_files(cwd, exec_root, &paths).files
 }
 
 /// `--files` resolved against `exec_root`, plus warnings about dropped /

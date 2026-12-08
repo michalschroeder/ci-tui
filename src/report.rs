@@ -46,16 +46,16 @@ pub struct ReportOptions {
 
 impl ReportOptions {
     /// Options for `--format` / `--output`, annotating when the
-    /// `GITHUB_ACTIONS` env var is `true`. Removes an existing `--output`
-    /// file, so a run that stops before writing (error, Ctrl-C) leaves no
-    /// stale report.
+    /// `GITHUB_ACTIONS` env var is `true`. Truncates the `--output` file
+    /// ([`truncate_at_start`]), so a run that stops before writing (error,
+    /// Ctrl-C) leaves an empty file, not a stale report.
     ///
     /// # Errors
     ///
-    /// Returns an error if the existing `--output` file cannot be removed.
+    /// Returns an error if the `--output` file cannot be opened for writing.
     pub fn new(format: Format, output: Option<PathBuf>) -> Result<Self> {
         if let Some(path) = &output {
-            remove_stale(path)?;
+            truncate_at_start(path)?;
         }
         let github = std::env::var_os("GITHUB_ACTIONS").is_some_and(|v| v == "true");
         Ok(Self {
@@ -104,14 +104,18 @@ impl ReportOptions {
     }
 }
 
-/// Remove an old report at `path` (absent is fine)
-fn remove_stale(path: &std::path::Path) -> Result<()> {
-    match std::fs::remove_file(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            Err(e).with_context(|| format!("Failed to remove old report {}", path.display()))
-        }
-        _ => Ok(()),
-    }
+/// Create the report file at `path`, or truncate it in place
+//
+// `File::create` (#316), not removing it or renaming a temp file over it: a
+// symlink stays a link (its target is truncated), hard links and the mode
+// are kept, and a path that cannot be opened fails before any check runs.
+// The handle is dropped: the report is written by path at the end
+// (`std::fs::write`, same semantics), so a check that removed or rewrote
+// the file mid-run cannot leave it missing or with a stale tail.
+fn truncate_at_start(path: &std::path::Path) -> Result<()> {
+    std::fs::File::create(path)
+        .map(drop)
+        .with_context(|| format!("Failed to open report file {}", path.display()))
 }
 
 /// One simple-mode run, rendered as JSON or JUnit
@@ -984,6 +988,8 @@ mod tests {
     fn test_write_report_to_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("r.json");
+        // Longer than the report: none of it may be left
+        std::fs::write(&path, "stale ".repeat(1000)).unwrap();
         let options = ReportOptions {
             format: Format::Json,
             output: Some(path.clone()),
@@ -996,11 +1002,22 @@ mod tests {
     }
 
     #[test]
-    fn test_write_report_failure_is_error() {
+    fn test_new_with_missing_output_dir_is_error() {
         let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing/r.json");
+        let err = ReportOptions::new(Format::Json, Some(path.clone())).unwrap_err();
+        assert!(
+            format!("{err:#}").contains(&path.display().to_string()),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn test_write_report_failure_is_error() {
+        // Opens fine, every write fails (ENOSPC)
         let options = ReportOptions {
             format: Format::Junit,
-            output: Some(dir.path().join("missing/r.xml")),
+            output: Some("/dev/full".into()),
             github: false,
         };
         let err = options.write(&report(&[], &[])).unwrap_err();
