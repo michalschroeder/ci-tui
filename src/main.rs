@@ -181,7 +181,15 @@ fn init_color(colors: color::ConsoleColor) {
 /// Process exit code of the whole run
 async fn run() -> Result<i32> {
     let cli = Cli::parse_checked();
-    init_color(cli.color());
+    // Probed once: the `--watch` check and the run mode below must agree
+    let stdout_tty = std::io::stdout().is_terminal();
+    let colors = cli.color(stdout_tty);
+    init_color(colors);
+    // `--watch` needs the TUI: a usage error before any config is read, like
+    // the flag conflicts clap reports
+    if let Some(e) = cli.terminal_error(stdout_tty, colors.stderr) {
+        e.exit();
+    }
 
     if let Some(command) = cli.command {
         return run_subcommand(command, cli.config).map(|()| exit::SUCCESS);
@@ -201,7 +209,7 @@ async fn run() -> Result<i32> {
     };
 
     // Simple mode if stdout is not a terminal; a json / junit report implies it
-    let simple_mode = cli.simple || report.writes_report() || !std::io::stdout().is_terminal();
+    let simple_mode = cli.simple || report.writes_report() || !stdout_tty;
     // Console modes print notices and warnings on stderr, the TUI in-app
     let console = cli.list || cli.fix || simple_mode;
 
