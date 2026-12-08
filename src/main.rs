@@ -70,7 +70,33 @@ fn changed_files(
         cli_files(&cli.files, cwd, exec_root)?
     };
     changed_files.apply_ignore_patterns(config.compiled_ignore_patterns());
+    if let Some(output) = &cli.output {
+        let report = report_paths(output, cwd, exec_root, &changed_files);
+        changed_files.exclude(&report);
+    }
     Ok((changed_files, warnings))
+}
+
+/// Names of the `--output` file relative to `exec_root`: the path as given
+/// (when inside it) and every changed file that is the report itself (same
+/// device and inode: its symlink target, a hard link). It was truncated at
+/// start, so it would otherwise be a change selecting checks.
+fn report_paths(
+    output: &std::path::Path,
+    cwd: &std::path::Path,
+    exec_root: &std::path::Path,
+    changed: &git::ChangedFiles,
+) -> Vec<String> {
+    use std::os::unix::fs::MetadataExt;
+    let mut paths = git::resolve_cli_files(cwd, exec_root, &[output.to_path_buf()]).files;
+    if let Ok(report) = std::fs::metadata(cwd.join(output)) {
+        let is_report = |path: &&String| {
+            std::fs::symlink_metadata(exec_root.join(path))
+                .is_ok_and(|meta| (meta.dev(), meta.ino()) == (report.dev(), report.ino()))
+        };
+        paths.extend(changed.files.iter().filter(is_report).cloned());
+    }
+    paths
 }
 
 /// `--files` resolved against `exec_root`, plus warnings about dropped /

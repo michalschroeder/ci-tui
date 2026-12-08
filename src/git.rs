@@ -210,6 +210,13 @@ impl ChangedFiles {
         self.files.retain(kept);
         self.deleted.retain(kept);
     }
+
+    /// Remove `paths` (exact, root-relative) from files and deletions
+    pub fn exclude(&mut self, paths: &[String]) {
+        let kept = |path: &String| !paths.contains(path);
+        self.files.retain(kept);
+        self.deleted.retain(kept);
+    }
 }
 
 /// Paths of a [`ChangedFiles`] matching a pattern, in order
