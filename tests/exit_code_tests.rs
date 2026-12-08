@@ -6,7 +6,8 @@ use ci_tui::exit;
 mod common;
 use common::configs::{docker_yaml, grep_only_discovery_yaml, local_yaml, yaml_check, YAML_HEAD};
 use common::{
-    assert_code, commit, git, run_ci_tui, run_config, run_config_env, stderr, stdout, write,
+    assert_code, commit, git, run_ci_tui, run_ci_tui_env, run_config, run_config_env, stderr,
+    stdout, write,
 };
 use std::path::Path;
 use std::process::Output;
@@ -406,20 +407,29 @@ fn version_flags_print_version_hash_and_build_date() {
     }
 }
 
-// Edge case: raw YAML, markers show whether the pre-command / check ran.
-/// Local-mode config: group `g` whose pre-command touches `pre-ran` and
-/// check `c` running `command`
+/// #327's error text, spelled out here (not the production constant) so a
+/// changed or generic message fails these tests
+const WATCH_ERROR: &str = "--watch needs a terminal: stdout is not a TTY";
+
+// Edge case: raw YAML, markers count how often the pre-command / check ran.
+/// Local-mode config: group `g` whose pre-command appends a line to
+/// `pre-ran` and check `c` running `command`
 fn marker_yaml(command: &str) -> String {
     format!(
         "{YAML_HEAD}runner: local
 checks:
   g:
     pre_commands:
-      - {{ name: p, command: 'touch pre-ran' }}
+      - {{ name: p, command: 'echo x >> pre-ran' }}
     checks:
       c: {{ name: C, command: '{command}' }}
 "
     )
+}
+
+/// Lines in `marker` under `dir`: how often the command appending to it ran
+fn runs(dir: &Path, marker: &str) -> usize {
+    std::fs::read_to_string(dir.join(marker)).map_or(0, |text| text.lines().count())
 }
 
 /// Where ci-tui's stdout goes when it is not a terminal
@@ -444,13 +454,13 @@ fn run_without_tty(dir: &Path, args: &[&str], sink: NoTty) -> Output {
 #[case::piped(NoTty::Pipe)]
 #[case::redirected(NoTty::File)]
 fn watch_without_terminal_exits_2_running_nothing(#[case] sink: NoTty) {
-    let tmp = common::project(&marker_yaml("touch ran"), false);
+    let tmp = common::project(&marker_yaml("echo x >> ran"), false);
     let out = run_without_tty(tmp.path(), &["--watch", "--files", "a.rs"], sink);
     assert_code(&out, exit::CONFIG_ERROR);
     let err = stderr(&out);
-    assert!(err.contains(ci_tui::cli::WATCH_NEEDS_TTY), "{err}");
+    assert!(err.contains(WATCH_ERROR), "{err}");
     for marker in ["ran", "pre-ran"] {
-        assert!(!tmp.path().join(marker).exists(), "{marker} exists");
+        assert_eq!(runs(tmp.path(), marker), 0, "{marker}");
     }
     let printed = match sink {
         NoTty::Pipe => stdout(&out),
@@ -469,7 +479,7 @@ fn watch_without_terminal_wins_over_config_error(#[case] config: &str, #[case] e
     let (_tmp, out) = run_config(config, &args);
     assert_code(&out, exit::CONFIG_ERROR);
     let err = stderr(&out);
-    assert!(err.contains(ci_tui::cli::WATCH_NEEDS_TTY), "{err}");
+    assert!(err.contains(WATCH_ERROR), "{err}");
     assert!(
         !err.contains("ci-tui.yaml") && !err.contains("nope.yaml"),
         "{err}"
@@ -483,18 +493,133 @@ fn watch_without_terminal_wins_over_missing_config() {
     let out = run_ci_tui(tmp.path(), &["--watch"]);
     assert_code(&out, exit::CONFIG_ERROR);
     let err = stderr(&out);
-    assert!(err.contains(ci_tui::cli::WATCH_NEEDS_TTY), "{err}");
+    assert!(err.contains(WATCH_ERROR), "{err}");
     assert!(!err.contains("is required"), "{err}");
+}
+
+/// #327: the `--watch` error follows `--color` like console output does:
+/// `always` colors it on a captured stderr, `auto` keeps that plain
+#[rstest::rstest]
+#[case::always("--color=always", true)]
+#[case::auto("--color=auto", false)]
+fn watch_without_terminal_error_follows_color_flag(#[case] flag: &str, #[case] ansi: bool) {
+    let tmp = common::project(&marker_yaml("echo x >> ran"), false);
+    let out = run_without_tty(tmp.path(), &["--watch", flag], NoTty::Pipe);
+    assert_code(&out, exit::CONFIG_ERROR);
+    let err = stderr(&out);
+    assert!(err.contains(WATCH_ERROR), "{err:?}");
+    assert_eq!(err.contains('\x1b'), ansi, "{err:?}");
+}
+
+/// #327: the `--watch` error comes before Docker preflight: a `docker` stub
+/// on `PATH` logging every call stays silent (without `--watch` the same
+/// project calls it)
+#[test]
+fn watch_without_terminal_calls_no_docker() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = common::project(&docker_yaml(""), false);
+    let stub = "#!/bin/sh\necho \"$*\" >> \"$CI_TUI_TEST_DOCKER_LOG\"\n";
+    write(tmp.path(), "bin/docker", stub);
+    let mode = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(tmp.path().join("bin/docker"), mode).unwrap();
+    let path = format!(
+        "{}:{}",
+        tmp.path().join("bin").display(),
+        std::env::var("PATH").unwrap()
+    );
+    let log = tmp.path().join("docker.log");
+    let env = [
+        ("PATH", path.as_str()),
+        ("CI_TUI_TEST_DOCKER_LOG", log.to_str().unwrap()),
+    ];
+    let out = run_ci_tui_env(tmp.path(), &["--watch", "--files", "a.rs"], &env);
+    assert_code(&out, exit::CONFIG_ERROR);
+    let err = stderr(&out);
+    assert!(err.contains(WATCH_ERROR), "{err}");
+    let calls = std::fs::read_to_string(&log);
+    assert!(!log.exists(), "docker called: {calls:?}");
+    run_ci_tui_env(tmp.path(), &["--simple", "--files", "a.rs"], &env);
+    assert!(log.exists(), "control run never called the docker stub");
+}
+
+/// `script` running `shell` (sh syntax) on a pseudo-terminal in `dir`, with
+/// ci-tui's test environment, `NO_COLOR` unset and `TERM` set like a real
+/// terminal (clap's own `auto` colors only with one); `-e`: its exit status
+/// is the shell's
+fn in_pty(dir: &Path, shell: &str) -> std::process::Command {
+    let mut command = common::command_in("script", dir);
+    command
+        .args(["-qec", shell, "/dev/null"])
+        .env("SHELL", "/bin/sh")
+        .env("TERM", "xterm-256color")
+        .env_remove("NO_COLOR");
+    command
+}
+
+/// The ci-tui binary, single-quoted for [`in_pty`]'s shell
+fn quoted_bin() -> String {
+    format!("'{}'", env!("CARGO_BIN_EXE_ci-tui"))
+}
+
+/// #327 wiring: stdout redirected, stderr on a terminal: still the usage
+/// error (stdout is the stream checked), colored by the stderr decision:
+/// `auto` colors it on the terminal, `--no-color` keeps it plain
+#[rstest::rstest]
+#[case::auto("--color=auto", true)]
+#[case::no_color("--no-color", false)]
+fn watch_with_only_stderr_on_terminal_exits_2(#[case] flag: &str, #[case] ansi: bool) {
+    let tmp = common::project(&marker_yaml("echo x >> ran"), false);
+    let shell = format!("{} --watch {flag} --files a.rs > out.txt", quoted_bin());
+    let out = in_pty(tmp.path(), &shell).output().unwrap();
+    assert_code(&out, exit::CONFIG_ERROR);
+    // ci-tui's stderr, as the terminal showed it
+    let shown = stdout(&out);
+    assert!(shown.contains(WATCH_ERROR), "{shown:?}");
+    assert_eq!(shown.contains('\x1b'), ansi, "{shown:?}");
+    assert_eq!(runs(tmp.path(), "ran"), 0);
+}
+
+/// #327 wiring: stdout on a terminal, stderr captured: no usage error, the
+/// watch TUI starts, runs the check and keeps running (simple mode would
+/// exit after it)
+#[test]
+fn watch_with_stdout_on_terminal_starts_tui() {
+    use std::process::Stdio;
+    use std::time::Duration;
+    let tmp = common::project(&marker_yaml("echo x >> ran"), false);
+    // `--foreground`: ci-tui stays in the terminal's foreground group (raw
+    // mode); the timeout only backs up the kill below
+    let shell = format!(
+        "exec timeout --foreground -s KILL 60 {} --watch --files a.rs 2> err.txt",
+        quoted_bin()
+    );
+    // stdin held open: EOF there would reach the TUI's keyboard
+    let mut child = in_pty(tmp.path(), &shell)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let ran = common::wait_until(Duration::from_secs(30), || runs(tmp.path(), "ran") == 1);
+    std::thread::sleep(Duration::from_millis(500));
+    let running = child.try_wait().unwrap().is_none();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let err = std::fs::read_to_string(tmp.path().join("err.txt")).unwrap_or_default();
+    assert!(ran, "check did not run once; stderr: {err}");
+    assert!(running, "ci-tui exited; stderr: {err}");
+    assert!(!err.contains(WATCH_ERROR), "{err}");
 }
 
 /// `--exit-on-finish` without a terminal still runs once in simple mode
 #[rstest::rstest]
-#[case::passing("touch ran", exit::SUCCESS)]
-#[case::failing("touch ran; false", exit::CHECKS_FAILED)]
+#[case::passing("echo x >> ran", exit::SUCCESS)]
+#[case::failing("echo x >> ran; false", exit::CHECKS_FAILED)]
 fn exit_on_finish_without_terminal_runs_once(#[case] command: &str, #[case] code: i32) {
     let tmp = common::project(&marker_yaml(command), false);
     let args = ["--exit-on-finish", "--files", "a.rs"];
     let out = run_without_tty(tmp.path(), &args, NoTty::Pipe);
     assert_code(&out, code);
-    assert!(tmp.path().join("ran").exists() && tmp.path().join("pre-ran").exists());
+    for marker in ["ran", "pre-ran"] {
+        assert_eq!(runs(tmp.path(), marker), 1, "{marker}");
+    }
 }

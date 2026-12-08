@@ -246,7 +246,14 @@ pub fn run_ci_tui_env(
 /// `dir`), for callers that set up stdio themselves
 #[allow(dead_code)]
 pub fn ci_tui_command(dir: &std::path::Path) -> std::process::Command {
-    let mut cmd = isolated_git_command(env!("CARGO_BIN_EXE_ci-tui"));
+    command_in(env!("CARGO_BIN_EXE_ci-tui"), dir)
+}
+
+/// `Command` for `program` in `dir` with the environment [`ci_tui_command`]
+/// gives ci-tui (e.g. `script` wrapping it in a pseudo-terminal)
+#[allow(dead_code)]
+pub fn command_in(program: &str, dir: &std::path::Path) -> std::process::Command {
+    let mut cmd = isolated_git_command(program);
     cmd.current_dir(dir)
         .env("GIT_CEILING_DIRECTORIES", dir.parent().unwrap())
         .env_remove("GITHUB_ACTIONS");

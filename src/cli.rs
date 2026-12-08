@@ -256,13 +256,13 @@ impl Cli {
     }
 
     /// Color decision for this process: [`Self::color_choice`], whether
-    /// stdout / stderr are terminals and `NO_COLOR` (see
-    /// [`crate::color::ConsoleColor::decide`])
-    pub fn color(&self) -> crate::color::ConsoleColor {
+    /// stdout (`stdout_tty`, probed once by the caller) / stderr are
+    /// terminals and `NO_COLOR` (see [`crate::color::ConsoleColor::decide`])
+    pub fn color(&self, stdout_tty: bool) -> crate::color::ConsoleColor {
         use std::io::IsTerminal;
         crate::color::ConsoleColor::decide(
             self.color_choice(),
-            std::io::stdout().is_terminal(),
+            stdout_tty,
             std::io::stderr().is_terminal(),
             std::env::var_os(crate::color::NO_COLOR_ENV).as_deref(),
         )
@@ -362,16 +362,24 @@ fn find_config_dir<'a>(cwd: &'a Path, top: &Path) -> Option<&'a Path> {
 }
 
 /// Usage error for `--watch` when stdout is not a terminal
-pub const WATCH_NEEDS_TTY: &str = "--watch needs a terminal: stdout is not a TTY";
+const WATCH_NEEDS_TTY: &str = "--watch needs a terminal: stdout is not a TTY";
 
 impl Cli {
     /// Clap-styled usage error ([`CONFIG_ERROR`](crate::exit::CONFIG_ERROR))
     /// for `--watch` when stdout is not a terminal (`stdout_tty`): simple
     /// mode would take over and run once, so it is rejected like the
     /// `--watch --simple` conflict. `--exit-on-finish` still runs once then.
-    pub fn terminal_error(&self, stdout_tty: bool) -> Option<clap::Error> {
+    /// Colored by `stderr_color` (the resolved `--color` / `--no-color`
+    /// decision for stderr), not clap's own policy.
+    pub fn terminal_error(&self, stdout_tty: bool, stderr_color: bool) -> Option<clap::Error> {
+        let color = match stderr_color {
+            true => clap::ColorChoice::Always,
+            false => clap::ColorChoice::Never,
+        };
         (self.watch && !stdout_tty).then(|| {
-            Self::command().error(clap::error::ErrorKind::ArgumentConflict, WATCH_NEEDS_TTY)
+            Self::command()
+                .color(color)
+                .error(clap::error::ErrorKind::ArgumentConflict, WATCH_NEEDS_TTY)
         })
     }
 
@@ -657,7 +665,9 @@ mod tests {
     #[case::watch_with_tui_flags(&["ci-tui", "--watch", "--notify", "-f", "a.rs"])]
     fn test_watch_without_terminal_rejected(#[case] args: &[&str]) {
         let cli = Cli::try_parse_checked(args).unwrap();
-        let err = cli.terminal_error(false).expect("expected usage error");
+        let err = cli
+            .terminal_error(false, false)
+            .expect("expected usage error");
         assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
         assert_eq!(err.exit_code(), crate::exit::CONFIG_ERROR);
         assert!(err.to_string().contains(WATCH_NEEDS_TTY), "{err}");
@@ -672,7 +682,7 @@ mod tests {
     #[case::subcommand_piped(&["ci-tui", "validate"], false)]
     fn test_terminal_error_none(#[case] args: &[&str], #[case] stdout_tty: bool) {
         let cli = Cli::try_parse_checked(args).unwrap();
-        assert!(cli.terminal_error(stdout_tty).is_none());
+        assert!(cli.terminal_error(stdout_tty, false).is_none());
     }
 
     #[rstest::rstest]
