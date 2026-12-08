@@ -24,17 +24,23 @@ Done when every criterion is checkable and every interaction is answered. An `(i
 
 ## 2. Branch
 
-Leave plan mode first. `git status` must be clean; if dirty, ask the user. Then `git switch master && git pull` and `git switch -c <type>/<slug>-N`, where `<type>` is the conventional commit type (`feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `ci`, `chore`). Branch in place, no worktree.
+Leave plan mode first. The branch is `<type>/<slug>-N`, where `<type>` is the conventional commit type (`feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `ci`, `chore`). Pick the **checkout**, the first that applies:
+
+1. **Current worktree**: the session already runs in a linked worktree (`git rev-parse --git-dir` ≠ `--git-common-dir`). Use it.
+2. **New worktree**: the user asks for one, or the main checkout is dirty or not on `master` (another session's work). Create it with `EnterWorktree` (name `<type>-<slug>-N`); unavailable: `git worktree add .claude/worktrees/<type>-<slug>-N` and `cd` there.
+3. **In place**: the main checkout.
+
+In the checkout: `git status` must be clean (if dirty, ask the user), then `git fetch origin master` and `git switch --no-track -c <type>/<slug>-N origin/master`. Run every later command from the checkout root (the Makefile mounts `$PWD`); `origin/master` is the base everywhere below.
 
 ## 3. Delegate
 
-Dispatch the `senior-rust-engineer` subagent with the issue number and title, the brief verbatim (inline or as a scratchpad file path), and the branch name. It has no conversation context: the brief is all it knows. Its result arrives only as a real task notification; wait for it.
+Dispatch the `senior-rust-engineer` subagent with the issue number and title, the brief verbatim (inline or as a scratchpad file path), the branch name, and the checkout's absolute path. It has no conversation context: the brief is all it knows. Its result arrives only as a real task notification; wait for it.
 
 On `BLOCKED`: relay its question to the user, then continue the same agent via SendMessage with the answer. SendMessage unavailable: dispatch a fresh engineer with the brief, its last report, and the answer.
 
 ## 4. Verify
 
-You are the adversary: the engineer's report is a claim, the diff is the evidence. Run `make ci` yourself, read `git status` and the full `git diff master` (untracked files count), then:
+You are the adversary: the engineer's report is a claim, the diff is the evidence. Run `make ci` yourself, read `git status` and the full `git diff origin/master` (untracked files count), then:
 
 1. **Criteria**: each criterion and interaction maps to code plus a test (or manual check). Each test of new behaviour has a quoted **red** in the report: an assertion failure on the old behaviour (compile errors and panics in setup don't count); a test pinning unchanged behaviour is marked `guard`. A wiring or precedence criterion is tested through the real path (loader, `main` flow, runner), not a hand-built stand-in.
 2. **Review**: run the `code-review` skill on the branch diff, then the `simplify` skill report-only (you route its fixes). Every finding is a gap or a rejection with evidence. A finding that changes behaviour, not just structure, is a new criterion: it needs a red test, and a swap of external-tool semantics is checked across every state the old code handled (stopped, paused, missing, older version).
@@ -55,4 +61,4 @@ Gaps go to the engineer via SendMessage as one numbered list (one test per fix);
    - `Closes #N`.
 4. `gh pr checks --watch`; a red check is a gap (back to step 4).
 
-Done when the PR URL exists and checks are green; report it. If push or `gh pr create` fails, stop and report the error; never force-push. If a PR already exists for the branch, report its URL instead.
+Done when the PR URL exists and checks are green; report it, plus the worktree path if one was used (leave it in place: the user removes it). If push or `gh pr create` fails, stop and report the error; never force-push. If a PR already exists for the branch, report its URL instead.
