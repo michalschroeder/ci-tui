@@ -102,9 +102,10 @@ fn no_checks_run_still_writes_valid_docs() {
 
 #[test]
 fn unwritable_output_file_is_an_error() {
-    // `/dev/full` opens fine and fails on write: the late write is the error
-    let args = ["--format", "json", "--output", "/dev/full", "-f", "a.rs"];
-    let (_tmp, out) = run_config_env(&config("'true'"), &args, &[]);
+    // The report opens at start, then a check turns it into a dir: the late
+    // write is the error
+    let args = ["--format", "json", "--output", "r.json", "-f", "a.rs"];
+    let (_tmp, out) = run_config_env(&config("'rm r.json && mkdir r.json'"), &args, &[]);
     assert_code(&out, exit::ENV_ERROR);
     let stderr = stderr(&out);
     assert!(stderr.contains("Failed to write report"), "{stderr}");
@@ -112,8 +113,9 @@ fn unwritable_output_file_is_an_error() {
 
 #[test]
 fn failed_checks_exit_1_even_if_report_write_fails() {
-    let args = ["--format", "json", "--output", "/dev/full", "-f", "a.rs"];
-    let (_tmp, out) = run_config_env(&failing(), &args, &[]);
+    let args = ["--format", "json", "--output", "r.json", "-f", "a.rs"];
+    let failing = config("'rm r.json && mkdir r.json && false'");
+    let (_tmp, out) = run_config_env(&failing, &args, &[]);
     assert_code(&out, exit::CHECKS_FAILED);
     let stderr = stderr(&out);
     assert!(stderr.contains("Failed to write report"), "{stderr}");
@@ -147,6 +149,61 @@ fn stale_output_file_is_emptied_when_run_stops_early() {
     assert_code(&out, exit::CONFIG_ERROR);
     let left = std::fs::read_to_string(&report).expect("report file kept");
     assert_eq!(left, "", "stale report left in place");
+}
+
+/// Run the binary in `dir`; a run still going after 30 s is killed and
+/// fails the test (a blocking open of the report)
+fn run_with_deadline(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    let child = common::ci_tui_command(dir)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let child = std::cell::RefCell::new(child);
+    let done = common::wait_until(std::time::Duration::from_secs(30), || {
+        child.borrow_mut().try_wait().unwrap().is_some()
+    });
+    let mut child = child.into_inner();
+    if !done {
+        child.kill().unwrap();
+        panic!("ci-tui still running: blocked on the report file");
+    }
+    child.wait_with_output().unwrap()
+}
+
+/// Make a named pipe at `path`
+fn mkfifo(path: &std::path::Path) {
+    let status = std::process::Command::new("mkfifo").arg(path).status();
+    assert!(status.unwrap().success());
+}
+
+#[rstest::rstest]
+#[case::fifo("r.json")]
+#[case::symlink_to_fifo("link.json")]
+fn named_pipe_output_fails_before_any_check(#[case] output: &str) {
+    let tmp = project(&config("touch ran"), false);
+    mkfifo(&tmp.path().join("r.json"));
+    std::os::unix::fs::symlink("r.json", tmp.path().join("link.json")).unwrap();
+    let args = ["--format", "json", "--output", output, "-f", "a.rs"];
+    let out = run_with_deadline(tmp.path(), &args);
+    assert_code(&out, exit::ENV_ERROR);
+    assert!(!tmp.path().join("ran").exists(), "a check ran");
+    let stderr = stderr(&out);
+    assert!(stderr.contains("named pipe"), "{stderr}");
+}
+
+#[test]
+fn output_replaced_by_a_named_pipe_mid_run_fails_the_write() {
+    let tmp = project(&config("'rm r.json && mkfifo r.json'"), false);
+    let args = ["--format", "json", "--output", "r.json", "-f", "a.rs"];
+    let out = run_with_deadline(tmp.path(), &args);
+    assert_code(&out, exit::ENV_ERROR);
+    let stderr = stderr(&out);
+    assert!(
+        stderr.contains("Failed to write report") && stderr.contains("named pipe"),
+        "{stderr}"
+    );
 }
 
 /// The JSON report at `path`
@@ -202,9 +259,9 @@ fn output_file_keeps_hard_links_and_mode() {
     assert_eq!(read_report(&other)["summary"]["passed"], 2);
 }
 
-/// Git repo project with `a.rs` committed then edited and an untracked
-/// `out/r.json` left by a previous run; its `js` check runs for any changed
-/// `.json` file
+/// Git repo project with `a.rs` committed then edited, `fixture.json`
+/// committed unchanged and an untracked `out/r.json` left by a previous run;
+/// its `js` check runs for any changed `.json` file
 fn repo_with_old_report() -> tempfile::TempDir {
     // Edge case: a check triggered by the report's own extension
     let json_group = "  json:
@@ -218,6 +275,7 @@ fn repo_with_old_report() -> tempfile::TempDir {
     let json_pattern = "file_patterns:\n  json:\n    pattern: '\\.json$'\n";
     let yaml = config("'true'").replace("file_patterns:\n", json_pattern) + json_group;
     let tmp = project(&yaml, true);
+    common::write(tmp.path(), "fixture.json", "{}");
     git(tmp.path(), &["add", "."]);
     commit(tmp.path(), "init");
     common::write(tmp.path(), "a.rs", "fn a() { }\n");
@@ -230,11 +288,18 @@ fn repo_with_old_report() -> tempfile::TempDir {
 #[case::staged("out/r.json", &["--staged"])]
 #[case::listed("out/r.json", &["--files", "a.rs", "out/r.json"])]
 #[case::symlink("link.json", &["--base", "HEAD"])]
+#[case::hard_link("hard.json", &["--base", "HEAD"])]
 fn output_file_is_never_a_changed_file(#[case] output: &str, #[case] extra: &[&str]) {
     let tmp = repo_with_old_report();
     if output == "link.json" {
         // Edge case: the link and its target are both the report
         std::os::unix::fs::symlink("out/r.json", tmp.path().join(output)).unwrap();
+    }
+    if output == "hard.json" {
+        // Edge case: the report is the tracked `fixture.json` under another
+        // name, so truncating it changes `fixture.json` too
+        std::fs::remove_file(tmp.path().join("out/r.json")).unwrap();
+        std::fs::hard_link(tmp.path().join("fixture.json"), tmp.path().join(output)).unwrap();
     }
     if extra.contains(&"--staged") {
         git(tmp.path(), &["add", "-A"]);
@@ -242,7 +307,7 @@ fn output_file_is_never_a_changed_file(#[case] output: &str, #[case] extra: &[&s
     let args = [&["--format", "json", "--output", output][..], extra].concat();
     let out = run_ci_tui_env(tmp.path(), &args, &[]);
     assert_code(&out, exit::SUCCESS);
-    let doc = read_report(&tmp.path().join("out/r.json"));
+    let doc = read_report(&tmp.path().join(output));
     assert_eq!(doc["changed_files"], 1, "{doc}");
     let ids: Vec<_> = doc["checks"]
         .as_array()

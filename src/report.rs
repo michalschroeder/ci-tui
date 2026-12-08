@@ -92,7 +92,8 @@ impl ReportOptions {
             Format::Junit => report.junit(),
         };
         match &self.output {
-            Some(path) => std::fs::write(path, doc)
+            Some(path) => open_report(path)
+                .and_then(|mut file| Ok(file.write_all(doc.as_bytes())?))
                 .with_context(|| format!("Failed to write report to {}", path.display())),
             None => {
                 let mut out = std::io::stdout().lock();
@@ -106,17 +107,48 @@ impl ReportOptions {
 
 /// Create the report file at `path`, or truncate it in place
 //
-// `File::create` (#316), not removing it or renaming a temp file over it: a
-// symlink stays a link (its target is truncated), hard links and the mode
-// are kept, and a path that cannot be opened fails before any check runs.
-// The handle is dropped: the report is written by path at the end
-// (`std::fs::write`, same semantics), so a check that removed or rewrote
-// the file mid-run cannot leave it missing or with a stale tail.
+// Truncated in place at start (#316), not removed or renamed over: a symlink
+// stays a link (its target is truncated), hard links and the mode are kept,
+// and a path that cannot be opened fails before any check runs. The handle
+// is dropped: the report is written by path at the end ([`open_report`]
+// again), so a check that removed or rewrote the file mid-run cannot leave
+// it missing or with a stale tail.
 fn truncate_at_start(path: &std::path::Path) -> Result<()> {
-    std::fs::File::create(path)
+    open_report(path)
         .map(drop)
         .with_context(|| format!("Failed to open report file {}", path.display()))
 }
+
+/// Open `path` for writing, created or truncated in place; a named pipe
+/// (also through a symlink) is an error instead of a wait for a reader
+//
+// Opened `O_NONBLOCK`, so a FIFO without a reader fails at once (`ENXIO`)
+// and one with a reader is caught by the `fstat`; the flag is then cleared
+// for the write.
+fn open_report(path: &std::path::Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+    let is_fifo = |meta: std::io::Result<std::fs::Metadata>| {
+        meta.is_ok_and(|meta| meta.file_type().is_fifo())
+    };
+    let opened = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path);
+    let file = match opened {
+        Err(_) if is_fifo(std::fs::metadata(path)) => anyhow::bail!(NAMED_PIPE),
+        Err(e) => return Err(e.into()),
+        Ok(file) if is_fifo(file.metadata()) => anyhow::bail!(NAMED_PIPE),
+        Ok(file) => file,
+    };
+    let flags = rustix::fs::fcntl_getfl(&file)?;
+    rustix::fs::fcntl_setfl(&file, flags - rustix::fs::OFlags::NONBLOCK)?;
+    Ok(file)
+}
+
+/// Error for a named pipe `--output`
+const NAMED_PIPE: &str = "it is a named pipe (FIFO): write the report to a file";
 
 /// One simple-mode run, rendered as JSON or JUnit
 pub struct Report<'a> {
@@ -1013,11 +1045,23 @@ mod tests {
     }
 
     #[test]
+    fn test_open_report_refuses_a_named_pipe_without_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("r.json");
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+        // No reader: a blocking open would hang here
+        let err = open_report(&path).unwrap_err();
+        assert!(format!("{err:#}").contains("named pipe"), "{err:#}");
+    }
+
+    #[test]
     fn test_write_report_failure_is_error() {
-        // Opens fine, every write fails (ENOSPC)
+        // A dir where the report goes: the write cannot open it
+        let dir = tempfile::tempdir().unwrap();
         let options = ReportOptions {
             format: Format::Junit,
-            output: Some("/dev/full".into()),
+            output: Some(dir.path().into()),
             github: false,
         };
         let err = options.write(&report(&[], &[])).unwrap_err();
