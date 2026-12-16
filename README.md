@@ -162,6 +162,8 @@ Changed files are detected against `origin/{base_branch}`, then `{base_branch}`,
 
 Cancel, timeout, quit and rerun kill the check's whole process tree, and `docker kill` the container of a `docker compose run` / `docker run`. Limitation: for `docker exec` into a running container only the local client is killed; the command keeps running inside the container until it exits.
 
+A check or pre-command may start background processes (`redis-server &`): it finishes with its shell's exit status when the shell exits (after a 200 ms grace period for late output; `timeout` applies to the shell only), and the background process keeps running (its later output is discarded; once ci-tui exits its next write kills it, SIGPIPE, unless it redirects its output). This applies to `runner: local` and `host: true` pre-commands. In docker mode a `docker run` / `docker compose run` container stops with its shell, taking its background processes with it; a `docker exec` into a running container finishes about 2 s after its shell exits (Docker then closes the streams), and a background process there survives only if it redirects its output (`redis-server >/dev/null 2>&1 &`).
+
 Info messages (e.g. "Command copied") auto-dismiss after 3s; errors stay until a keypress; progress messages ("Refreshing changed files...") stay until the work finishes. Any keypress dismisses the message and still performs its action.
 
 ## CI / scripting usage
