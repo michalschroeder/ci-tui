@@ -14,6 +14,10 @@
   "packageRules": [
     {
       "matchManagers": ["cargo"],
+      "rangeStrategy": "pin"
+    },
+    {
+      "matchManagers": ["cargo"],
       "matchUpdateTypes": ["minor", "patch"],
       "groupName": "rust crates (non-major)"
     }
