@@ -1789,7 +1789,7 @@ mod timeout_tests {
 
     /// Outcome and output of local-mode pre-command `command` (`timeout`,
     /// `max_output_lines` = `max_lines`) as its `PreCommandFinished` reports
-    async fn pre_command_finished(
+    pub(super) async fn pre_command_finished(
         command: &str,
         timeout: Option<Duration>,
         max_lines: usize,
@@ -1975,6 +1975,95 @@ mod timeout_tests {
         .await;
 
         assert_eq!(output, format!("{warning}\n{rest}"));
+    }
+}
+
+/// #276: a command whose shell exits while something it backgrounded still
+/// holds the output pipes finishes with the shell (after a short grace), the
+/// background process left running
+mod background_pipes_tests {
+    use super::*;
+    use ci_tui::runner::{run_single_check_with_executor, PreCommandOutcome, RealCommandExecutor};
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    /// Well under the backgrounded `sleep 20`, well over the grace
+    const PROMPT: Duration = Duration::from_secs(5);
+
+    /// Within it the shell exits, well before the background `sleep 20`
+    const TIMEOUT: Duration = Duration::from_secs(3);
+
+    /// Result of local check `command` under `timeout`, and how long it took
+    async fn run_check(command: &str, timeout: Option<Duration>) -> (CheckResult, Duration) {
+        let mut check = common::make_exec_check("bg", command, None);
+        check.definition.timeout = timeout;
+        let start = Instant::now();
+        let result = run_single_check_with_executor(
+            &check,
+            Path::new("/tmp"),
+            &local_sh(),
+            &RealCommandExecutor,
+            DEFAULT_MAX_OUTPUT_LINES,
+        )
+        .await;
+        (result, start.elapsed())
+    }
+
+    /// Status from the shell, within its timeout or without one
+    #[rstest]
+    #[case::passes("sleep 20 & echo started", CheckStatus::Passed)]
+    #[case::fails("sleep 20 & echo started; exit 3", CheckStatus::Failed)]
+    #[tokio::test]
+    async fn check_finishes_with_its_shell(
+        #[case] command: &str,
+        #[case] status: CheckStatus,
+        #[values(None, Some(TIMEOUT))] timeout: Option<Duration>,
+    ) {
+        let (result, took) = run_check(command, timeout).await;
+
+        assert_eq!(result.status, status);
+        assert_eq!(result.output, "started\n");
+        assert!(took < PROMPT, "took {took:?}");
+    }
+
+    /// After the grace the pipes stay open (drained by a detached task): a
+    /// background child writing later is not killed by SIGPIPE
+    #[tokio::test]
+    async fn background_child_writing_after_grace_keeps_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let command = format!(
+            "(sleep 0.6; echo late; echo late >&2; touch '{}') & echo started",
+            marker.display()
+        );
+
+        let (result, _) = run_check(&command, None).await;
+
+        assert!(!marker.exists(), "check waited for its background child");
+        assert_eq!(result.status, CheckStatus::Passed);
+        assert_eq!(result.output, "started\n");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !marker.exists() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(marker.exists(), "background child was killed");
+    }
+
+    /// Passed, so the group's checks run
+    #[rstest]
+    #[tokio::test]
+    async fn pre_command_passes_when_its_shell_exits(
+        #[values(None, Some(TIMEOUT))] timeout: Option<Duration>,
+    ) {
+        let start = Instant::now();
+
+        let finished =
+            super::timeout_tests::pre_command_finished("sleep 20 & echo started", timeout, 100)
+                .await;
+
+        let took = start.elapsed();
+        assert_eq!(finished, (PreCommandOutcome::Passed, "started".to_string()));
+        assert!(took < PROMPT, "took {took:?}");
     }
 }
 
@@ -2419,6 +2508,23 @@ mod streaming_tests {
         assert_eq!(stdout, expected, "all content delivered in order");
         assert_eq!(stderr, "oops\n");
         assert_eq!(finished(&events).1.output, expected);
+    }
+
+    /// #276: output a background child writes within the grace after its
+    /// shell exited is kept, streamed and in the result; the check does not
+    /// wait for the child
+    #[tokio::test]
+    async fn real_executor_keeps_background_output_within_grace() {
+        let start = std::time::Instant::now();
+        let events = run_local("(sleep 0.05; echo late; sleep 20) & echo started").await;
+
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
+        let stdout: String = chunks(&events).iter().map(|(o, _)| o.as_str()).collect();
+        assert_eq!(stdout, "started\nlate\n");
+        let result = finished(&events).1;
+        assert_eq!(result.status, CheckStatus::Passed);
+        assert_eq!(result.output, "started\nlate\n");
     }
 
     /// #379: only compose mode's `docker compose` prints Docker warning
