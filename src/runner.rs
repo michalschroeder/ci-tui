@@ -76,9 +76,9 @@ const EXIT_GRACE: Duration = Duration::from_millis(200);
 /// [`run_capped`] with a sink derived from the caller's (pre-commands:
 /// [`Self::none`]) by [`Self::for_command`]: Docker warning lines dropped
 /// for a command `docker compose` runs, and under a timeout a copy of the
-/// chunks kept, so a timed-out command's output so far is not lost. The
-/// derived sink is the per-command context: live output, capture, and the
-/// exit flag [`execute_with_timeout`] reads ([`Self::shell_exited`]).
+/// chunks kept, so a timed-out command's output so far is not lost. It also
+/// carries the shell's exit to [`execute_with_timeout`]
+/// ([`Self::shell_exited`]), on a flag of that call's own.
 #[derive(Clone, Default, Debug)]
 pub struct OutputSink {
     /// Check id and channel of the live chunks
@@ -88,7 +88,8 @@ pub struct OutputSink {
     /// Copy of the chunks sent: (stdout, stderr), each kept to its last
     /// `.1` lines ([`Tail::push`])
     capture: Option<(CapturedOutput, usize)>,
-    /// Set once the command's shell exited ([`Self::mark_exited`])
+    /// Set once the command's shell exited ([`Self::mark_exited`]); fresh
+    /// per [`execute_with_timeout`] call ([`Self::with_own_exit_flag`])
     exited: Arc<AtomicBool>,
 }
 
@@ -118,8 +119,7 @@ impl OutputSink {
     /// chunks when `filter_docker_warnings` (`docker compose` runs it,
     /// [`ExecTarget::filters_docker_warnings`]); with `capture_lines`, the
     /// chunks are also kept, the last that many lines per stream
-    /// ([`Self::captured`]). Each command gets its own exit flag
-    /// ([`Self::shell_exited`]).
+    /// ([`Self::captured`]).
     fn for_command(&self, filter_docker_warnings: bool, capture_lines: Option<usize>) -> Self {
         Self {
             live: self.live.clone(),
@@ -184,23 +184,45 @@ impl OutputSink {
     /// sink drops them), capturing it when the sink captures. Skipped when empty; send
     /// errors (receiver gone) are ignored.
     pub async fn send(&self, stdout: String, stderr: String) {
+        if let Some(delivery) = self.delivery(stdout, stderr) {
+            delivery.await;
+        }
+    }
+
+    /// [`Self::send`] split in two: filters and captures the chunk now,
+    /// returns the live send still to await (`None`: nothing to send). Owns
+    /// its data, so [`read_streaming`] polls it beside its reads.
+    fn delivery(&self, stdout: String, stderr: String) -> Option<Delivery> {
         let stderr = self.filtered(stderr);
         if stdout.is_empty() && stderr.is_empty() {
-            return;
+            return None;
         }
         self.keep(&stdout, &stderr);
-        let Some((check_id, tx)) = &self.live else {
-            return;
-        };
-        let _ = tx
-            .send(RunnerEvent::CheckOutput {
-                check_id: check_id.clone(),
-                stdout,
-                stderr,
-            })
-            .await;
+        let (check_id, tx) = self.live.clone()?;
+        Some(Box::pin(async move {
+            let _ = tx
+                .send(RunnerEvent::CheckOutput {
+                    check_id,
+                    stdout,
+                    stderr,
+                })
+                .await;
+        }))
+    }
+
+    /// This sink with its own exit flag: one per [`execute_with_timeout`]
+    /// call, so a reused or cloned sink never carries another run's exit
+    fn with_own_exit_flag(&self) -> Self {
+        Self {
+            exited: Arc::default(),
+            ..self.clone()
+        }
     }
 }
+
+/// A live output chunk being sent ([`OutputSink::delivery`]); dropping it
+/// drops the chunk, never the bytes in the command's result
+type Delivery = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// Trait for executing commands, allowing mock implementations in tests
 #[cfg_attr(any(test, feature = "test"), mockall::automock)]
@@ -349,8 +371,11 @@ impl CommandExecutor for CachingExecutor {
 }
 
 /// Read `child`'s piped stdout/stderr while waiting for it, streaming
-/// complete lines to `sink` every [`OUTPUT_FLUSH_INTERVAL`] (rest flushed at
-/// the end). Returns the exit status and the raw output. Dropped before
+/// complete lines to `sink` every [`OUTPUT_FLUSH_INTERVAL`] (a stream at
+/// EOF: all of it; rest flushed at the end). A send never blocks the reads
+/// or the wait: it is polled beside them, and the last ones are dropped
+/// at the grace's end (the result still has their bytes). Returns the exit
+/// status and the raw output. Dropped before
 /// the end (timeout), the output not sent yet, an unterminated last line
 /// included, goes to the sink's capture ([`ReadBuffers`]).
 ///
@@ -384,6 +409,9 @@ async fn read_streaming(
     // Polled only once the shell exited, reset to its end then
     let grace = tokio::time::sleep(EXIT_GRACE);
     tokio::pin!(grace);
+    // The live chunk being sent, polled beside the reads and the shell: a
+    // receiver that falls behind delays neither (the next flush waits)
+    let mut sending: Option<Delivery> = None;
 
     while pipes.exit.is_none() || pipes.open() {
         bufs.stdout.reserve(READ_CHUNK_BYTES);
@@ -406,16 +434,22 @@ async fn read_streaming(
                 sink.mark_exited();
                 grace.as_mut().reset(tokio::time::Instant::now() + EXIT_GRACE);
             }
-            _ = flush.tick(), if sink.is_some() => {
-                let (out, err) = bufs.unsent(false);
-                sink.send(out, err).await;
+            () = deliver(&mut sending) => sending = None,
+            // A stream at EOF sends its unterminated last line too
+            _ = flush.tick(), if sink.is_some() && sending.is_none() => {
+                let (out, err) = bufs.unsent(pipes.out.is_none(), pipes.err.is_none());
+                sending = sink.delivery(out, err);
             }
             () = &mut grace, if pipes.exit.is_some() => break,
         }
     }
     if sink.is_some() {
-        let (out, err) = bufs.unsent(true);
-        sink.send(out, err).await;
+        let (out, err) = bufs.unsent(true, true);
+        let rest = sink.delivery(out, err);
+        // The shell exited: a receiver still behind at the grace's end
+        // misses these chunks, the result holds their bytes anyway
+        let last = deliver_all([sending, rest].into_iter().flatten());
+        let _ = tokio::time::timeout_at(grace.deadline(), last).await;
     }
 
     let (stdout, stderr) = bufs.finish();
@@ -463,6 +497,22 @@ impl Drop for Pipes {
     }
 }
 
+/// Await the pending live send; pending forever without one, so `select!`
+/// skips it
+async fn deliver(sending: &mut Option<Delivery>) {
+    match sending {
+        Some(delivery) => delivery.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Await `deliveries` in order
+async fn deliver_all(deliveries: impl IntoIterator<Item = Delivery>) {
+    for delivery in deliveries {
+        delivery.await;
+    }
+}
+
 /// Read `pipe` to EOF (or a read error), discarding the bytes
 async fn discard<R: tokio::io::AsyncRead + Unpin + Send + 'static>(mut pipe: R) {
     let _ = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await;
@@ -492,11 +542,12 @@ impl<'a> ReadBuffers<'a> {
         }
     }
 
-    /// Decoded unsent (stdout, stderr): complete lines, or all when `all`
-    fn unsent(&mut self, all: bool) -> (String, String) {
+    /// Decoded unsent (stdout, stderr): complete lines, or all of a stream
+    /// whose flag (`out_all`, `err_all`) is set
+    fn unsent(&mut self, out_all: bool, err_all: bool) -> (String, String) {
         (
-            unsent(&self.stdout, &mut self.out_sent, all),
-            unsent(&self.stderr, &mut self.err_sent, all),
+            unsent(&self.stdout, &mut self.out_sent, out_all),
+            unsent(&self.stderr, &mut self.err_sent, err_all),
         )
     }
 
@@ -515,7 +566,7 @@ impl Drop for ReadBuffers<'_> {
         // Nothing to decode for a sink without a capture (a cancel, no
         // timeout): the drop must not copy a long unsent tail
         if self.sink.captures() {
-            let (out, err) = self.unsent(true);
+            let (out, err) = self.unsent(true, true);
             self.sink.capture(&out, err);
         }
     }
@@ -733,10 +784,10 @@ async fn run_capped(
 /// [`execute_built`] bounded by `timeout` (`None` = unbounded).
 ///
 /// The timeout applies to the command's shell: when it expires after the
-/// shell exited ([`OutputSink::shell_exited`] of `sink`, one per command:
-/// [`OutputSink::for_command`]), the run's remaining grace
-/// drain ([`read_streaming`], at most [`EXIT_GRACE`]) is awaited and its
-/// result returned. Else returns `Err(message)`; expiry drops the
+/// shell exited ([`OutputSink::shell_exited`], on a flag of this call's
+/// own: [`OutputSink::with_own_exit_flag`]), the run's remaining grace
+/// drain ([`read_streaming`], at most [`EXIT_GRACE`], live sends included)
+/// is awaited and its result returned. Else returns `Err(message)`; expiry drops the
 /// [`execute_built`] future, which kills the command (see there). The
 /// timeout wraps the executor future rather than living in
 /// [`CommandExecutor`] so mocks stay unchanged.
@@ -747,6 +798,7 @@ pub async fn execute_with_timeout(
     timeout: Option<Duration>,
     sink: &OutputSink,
 ) -> std::result::Result<CommandOutput, String> {
+    let sink = &sink.with_own_exit_flag();
     let run = execute_built(executor, command, working_dir, sink);
     let Some(limit) = timeout else {
         return Ok(run.await);
@@ -2416,25 +2468,21 @@ mod tests {
         fn kill_container(&self, _: &str) {}
     }
 
-    async fn run_exits_then_drains(exits: bool) -> std::result::Result<CommandOutput, String> {
+    async fn run_exits_then_drains(
+        exits: bool,
+        sink: &OutputSink,
+    ) -> std::result::Result<CommandOutput, String> {
         let executor = ExitsThenDrains(exits);
         let command = BuiltCommand::plain("");
         let timeout = Some(Duration::from_millis(30));
-        execute_with_timeout(
-            &executor,
-            &command,
-            Path::new("/tmp"),
-            timeout,
-            &OutputSink::none(),
-        )
-        .await
+        execute_with_timeout(&executor, &command, Path::new("/tmp"), timeout, sink).await
     }
 
     /// #276: a shell that exited before its timeout keeps its result even
     /// when the grace drain runs past the deadline
     #[tokio::test(start_paused = true)]
     async fn test_timeout_does_not_cut_grace_after_shell_exit() {
-        let output = run_exits_then_drains(true).await;
+        let output = run_exits_then_drains(true, &OutputSink::none()).await;
 
         let output = output.expect("shell exited before the deadline: not timed out");
         assert!(!output.success, "status from the shell");
@@ -2444,7 +2492,19 @@ mod tests {
     /// Guard: a shell still running at its deadline times out
     #[tokio::test(start_paused = true)]
     async fn test_timeout_applies_before_shell_exit() {
-        let output = run_exits_then_drains(false).await;
+        let output = run_exits_then_drains(false, &OutputSink::none()).await;
+
+        assert_eq!(output.unwrap_err(), "timed out after 0s");
+    }
+
+    /// #276: one sink reused for two runs: the first run's shell exit does
+    /// not exempt the second from its timeout
+    #[tokio::test(start_paused = true)]
+    async fn test_exit_flag_is_per_call_with_reused_sink() {
+        let sink = OutputSink::none();
+        assert!(run_exits_then_drains(true, &sink).await.is_ok());
+
+        let output = run_exits_then_drains(false, &sink).await;
 
         assert_eq!(output.unwrap_err(), "timed out after 0s");
     }
@@ -2529,6 +2589,75 @@ mod tests {
             expected.len()
         );
         assert!(output.success);
+    }
+
+    /// A live sink whose channel is full and stays full (receiver open,
+    /// never reading)
+    fn stuck_sink() -> (OutputSink, mpsc::Receiver<RunnerEvent>) {
+        let (tx, rx) = mpsc::channel(1);
+        tx.try_send(RunnerEvent::AllFinished).unwrap();
+        (OutputSink::new("c", tx), rx)
+    }
+
+    /// `command` through [`execute_with_timeout`] with a 2 s timeout and a
+    /// [`stuck_sink`]; panics if it takes 4 s
+    async fn run_with_stuck_receiver(command: &str) -> std::result::Result<CommandOutput, String> {
+        let (sink, _rx) = stuck_sink();
+        let command = BuiltCommand::plain(command);
+        let run = execute_with_timeout(
+            &RealCommandExecutor,
+            &command,
+            Path::new("/tmp"),
+            Some(Duration::from_secs(2)),
+            &sink,
+        );
+        tokio::time::timeout(Duration::from_secs(4), run)
+            .await
+            .expect("run held by the full live channel")
+    }
+
+    /// #276: a live receiver that stops reading does not hold the result of
+    /// a shell that exited (last chunk's send bounded by the grace)
+    #[tokio::test]
+    async fn test_stuck_live_receiver_does_not_hold_exited_shell() {
+        let output = run_with_stuck_receiver("printf tail").await;
+
+        let output = output.expect("shell exited before its timeout");
+        assert!(output.success);
+        assert_eq!(output.stdout, "tail");
+    }
+
+    /// #276: a pending live send does not keep the run from seeing its
+    /// shell exit (no timeout for an exited shell); the result keeps every
+    /// byte
+    #[tokio::test]
+    async fn test_stuck_live_receiver_does_not_hide_shell_exit() {
+        let output = run_with_stuck_receiver("echo line; sleep 0.4; printf tail").await;
+
+        let output = output.expect("shell exited 1.6 s before its timeout");
+        assert!(output.success);
+        assert_eq!(output.stdout, "line\ntail");
+    }
+
+    /// An unterminated last line is streamed once its pipe reached EOF,
+    /// while the shell still runs (so a cancel keeps it)
+    #[tokio::test]
+    async fn test_partial_line_streamed_once_pipes_close() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let sink = OutputSink::new("c", tx);
+        let command = "printf ready; exec >/dev/null 2>&1; sleep 30";
+        let run = RealCommandExecutor.execute(command, Path::new("/tmp"), &sink);
+        tokio::pin!(run);
+
+        let chunk = tokio::select! {
+            _ = &mut run => panic!("the command sleeps 30 s"),
+            chunk = tokio::time::timeout(Duration::from_secs(3), rx.recv()) => chunk,
+        };
+
+        match chunk {
+            Ok(Some(RunnerEvent::CheckOutput { stdout, .. })) => assert_eq!(stdout, "ready"),
+            other => panic!("`ready` expected while running, got {other:?}"),
+        }
     }
 
     #[test]
