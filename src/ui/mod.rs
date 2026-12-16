@@ -1269,11 +1269,11 @@ fn handle_help_key_event(app: &mut App, key: KeyEvent) -> Action {
 
 /// Handle a key press while an output search (`/`) is open, whether still
 /// typing or confirmed (highlight visible). While typing, every key is
-/// intercepted (characters build the query, `Enter` confirms, `Backspace`
-/// edits, `Esc` cancels). Once confirmed, only `Esc` (clear highlight) is
-/// intercepted; anything else returns `None` so the caller falls through to
-/// normal handling (list nav, retry, etc. keep acting while a highlight is
-/// shown).
+/// intercepted (characters build the query, Ctrl / Alt ones swallowed
+/// untyped, `Enter` confirms, `Backspace` edits, `Esc` cancels). Once
+/// confirmed, only `Esc` (clear highlight) is intercepted; anything else
+/// returns `None` so the caller falls through to normal handling (list nav,
+/// retry, etc. keep acting while a highlight is shown).
 fn handle_search_key_event(app: &mut App, key: KeyEvent) -> Option<Action> {
     let typing = app.view.search.as_ref()?.typing;
     if !typing {
@@ -1289,7 +1289,13 @@ fn handle_search_key_event(app: &mut App, key: KeyEvent) -> Option<Action> {
         KeyCode::Esc => app.cancel_search(),
         KeyCode::Enter => dashboard::confirm_search(app),
         KeyCode::Backspace => app.search_backspace(),
-        KeyCode::Char(c) => app.search_push(c),
+        KeyCode::Char(c)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            app.search_push(c)
+        }
         _ => {}
     }
     Some(Action::Continue)
@@ -2471,6 +2477,68 @@ checks:
         let action = handle_key_event(&mut app, key, &mut tasks);
         assert!(matches!(action, Action::Continue));
         assert_eq!(app.view.search.as_ref().unwrap().query, "q");
+    }
+
+    /// Open a search, press `keys` in order, return the query typed so far
+    fn search_query_after(keys: &[KeyEvent]) -> String {
+        let config = test_config();
+        let mut app = make_test_app(&config);
+        let (mut tasks, _rx) = make_test_tasks(&config);
+        key_mode(&mut app, "search_typing");
+        for key in keys {
+            handle_key_event(&mut app, *key, &mut tasks);
+        }
+        app.view.search.as_ref().unwrap().query.clone()
+    }
+
+    fn chars(text: &str) -> Vec<KeyEvent> {
+        text.chars()
+            .map(|c| press(KeyCode::Char(c), KeyModifiers::NONE))
+            .collect()
+    }
+
+    #[test]
+    fn test_ctrl_keys_are_not_typed_into_a_search() {
+        let mut keys = chars("hel");
+        keys.push(press(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        keys.push(press(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(search_query_after(&keys), "hel");
+    }
+
+    #[test]
+    fn test_alt_keys_are_not_typed_into_a_search() {
+        let mut keys = chars("hel");
+        keys.push(press(KeyCode::Char('x'), KeyModifiers::ALT));
+        keys.push(press(
+            KeyCode::Char('X'),
+            KeyModifiers::ALT | KeyModifiers::SHIFT,
+        ));
+        assert_eq!(search_query_after(&keys), "hel");
+    }
+
+    #[test]
+    fn test_shifted_and_plain_keys_are_typed_into_a_search() {
+        let keys = [
+            press(KeyCode::Char('H'), KeyModifiers::SHIFT),
+            press(KeyCode::Char('q'), KeyModifiers::NONE),
+        ];
+        assert_eq!(search_query_after(&keys), "Hq");
+    }
+
+    #[test]
+    fn test_ctrl_key_while_typing_a_search_is_swallowed() {
+        let config = test_config();
+        let mut app = make_test_app(&config);
+        key_mode(&mut app, "search_typing");
+        app.view.output_scroll = 5;
+        let (mut tasks, _rx) = make_test_tasks(&config);
+        let key = press(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        let action = handle_key_event(&mut app, key, &mut tasks);
+        assert!(matches!(action, Action::Continue));
+        let search = app.view.search.as_ref().unwrap();
+        assert!(search.typing, "Ctrl-D ended the search typing");
+        assert_eq!(search.query, "", "Ctrl-D was typed into the search");
+        assert_eq!(app.view.output_scroll, 5, "Ctrl-D scrolled the output");
     }
 
     #[tokio::test]
