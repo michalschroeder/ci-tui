@@ -23,18 +23,18 @@ crossterm = { version = "=0.29.0", features = ["event-stream"] }
 ansi-to-tui = "=9.0.0"
 
 # Async runtime
-tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "process", "signal", "sync", "time", "io-util"] }
+tokio = { version = "=1.54.2", features = ["rt-multi-thread", "macros", "process", "signal", "sync", "time", "io-util"] }
 async-trait = "=0.1.92"
 
 # CLI parsing
 clap = { version = "=4.6.10", features = ["derive"] }
 
 # Configuration
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 serde_yaml = "=0.9.34+deprecated"
-indexmap = { version = "=2.14.2", features = ["serde"] }  # Preserves YAML key order
+indexmap = { version = "=2.15.0", features = ["serde"] }  # Preserves YAML key order
 schemars = { version = "=1.2.3", features = ["indexmap2"] }  # JSON Schema for ci-tui.yaml (`ci-tui schema`)
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 
 # Error handling
 thiserror = "=2.0.21"
@@ -44,7 +44,7 @@ color-eyre = "=0.6.5"
 # Utilities
 regex = "=1.13.2"
 regex-syntax = "=0.8.12"          # grep_search: where a placeholder stands in the pattern
-chrono = "=0.4.45"
+chrono = "=0.4.46"
 base64 = "=0.23.1"
 tempfile = "=3.27.0"                # Private temp dir for `o` / `O` viewer files
 rustix = { version = "=1.1.6", features = ["fs"] }  # `w`: openat / renameat under `.ci-tui/`, no symlinks followed
@@ -70,7 +70,7 @@ panic = "abort"
 # TUI SIGINT handler with `siginfo` (`ui::interrupt`): both already in
 # Cargo.lock via tokio, no new crate to build
 [target.'cfg(unix)'.dependencies]
-signal-hook-registry = "=1.4.8"
+signal-hook-registry = "=1.4.9"
 libc = "=0.2.191"
 
 [dev-dependencies]
@@ -78,7 +78,7 @@ libc = "=0.2.191"
 mockall = "=0.15.0"              # Trait-based mocking with #[automock]
 rstest = "=0.29.1"               # Test fixtures and parameterized tests
 pretty_assertions = "=1.4.1"     # Colorful assertion diffs
-jsonschema = { version = "=0.64.1", default-features = false }  # Validate configs against the generated schema
+jsonschema = { version = "=0.66.1", default-features = false }  # Validate configs against the generated schema
 
 # Async testing support (mockall needs this for async traits)
 tokio-test = "=0.4.6"            # tokio testing utilities
