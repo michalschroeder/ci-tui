@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.2.2](https://github.com/michalschroeder/ci-tui/compare/v1.2.1...v1.2.2) (2026-12-18)
+
+
+### Bug Fixes
+
+* **deps:** pin dependencies ([#394](https://github.com/michalschroeder/ci-tui/issues/394)) ([5d6fe8d](https://github.com/michalschroeder/ci-tui/commit/5d6fe8dafa02e9b9eb1e7bd54230c53f95af3c4e))
+* **deps:** update rust crate ansi-to-tui to v9 ([#384](https://github.com/michalschroeder/ci-tui/issues/384)) ([9ac9832](https://github.com/michalschroeder/ci-tui/commit/9ac9832e85e4631f2c3abc75bc09ba7766bb37a2))
+* **deps:** update rust crates (non-major) ([#391](https://github.com/michalschroeder/ci-tui/issues/391)) ([eae6df8](https://github.com/michalschroeder/ci-tui/commit/eae6df891d21adad86f28474a56978cfe4a2d2d9))
+* don't wait for backgrounded processes holding output pipes after a command exits ([#393](https://github.com/michalschroeder/ci-tui/issues/393)) ([d960192](https://github.com/michalschroeder/ci-tui/commit/d960192d2e1c44e3e5a114474a2ad1a0da76deca))
+* make JUnit testsuite time the group's wall time ([#387](https://github.com/michalschroeder/ci-tui/issues/387)) ([f36e599](https://github.com/michalschroeder/ci-tui/commit/f36e5992b963840a7b81371878c8d780fa40b24b))
+* reject --watch when stdout is not a terminal ([#386](https://github.com/michalschroeder/ci-tui/issues/386)) ([56a230c](https://github.com/michalschroeder/ci-tui/commit/56a230cbabec07420ccedbd314e203b8ffc2a50a))
+* stop typing Ctrl / Alt keys into the search query ([#392](https://github.com/michalschroeder/ci-tui/issues/392)) ([c764e17](https://github.com/michalschroeder/ci-tui/commit/c764e1729931e7843b005bae073b6905f96e508b))
+* truncate --output in place at start instead of unlinking it ([#388](https://github.com/michalschroeder/ci-tui/issues/388)) ([c779ac5](https://github.com/michalschroeder/ci-tui/commit/c779ac5153f0fc2328c2d6ebf4a801aaa1dfcf60))
+
 ## [1.2.1](https://github.com/michalschroeder/ci-tui/compare/v1.2.0...v1.2.1) (2026-12-06)
 
 
