@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.29
 # Version arguments (global scope)
-ARG ALPINE_VERSION=3.24
+ARG ALPINE_VERSION=3.25
 ARG CI_TUI_GIT_HASH=unknown
 ARG CI_TUI_BUILD_DATE=unknown
 
