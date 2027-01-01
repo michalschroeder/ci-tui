@@ -1,6 +1,6 @@
 [package]
 name = "ci-tui"
-version = "1.2.1"
+version = "1.2.2"
 edition = "2021"
 description = "TUI for running and monitoring CI checks"
 license = "MIT OR Apache-2.0"
